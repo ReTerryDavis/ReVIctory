@@ -32,7 +32,8 @@ const BLOCK: u64 = 64 << 20;
 /// so a few long-lived staging pieces do not pin gigabytes of host RAM.
 const STAGING_BLOCK: u64 = 16 << 20;
 
-/// Bytes of a block of textures (`VICTORY_POOL_BLOCK_MB`: 32; 16 or 64).
+/// Bytes of a block of textures (`VICTORY_POOL_BLOCK_MB`: 32; 16 or 64 — 16
+/// on a small card run as one, `crate::vram::small_card`).
 ///
 /// 32 since play-20261128-014226: blocks of 64 MiB held 1,564 MB of holes
 /// in 3,968 MB, 1,288 MB of them in blocks under half full, at 94 % of the
@@ -49,14 +50,22 @@ const STAGING_BLOCK: u64 = 16 << 20;
 /// Textures larger than a block ([`ahead`] on) have memory of their own.
 pub(crate) fn block() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *SIZE.get_or_init(|| block_for(std::env::var("VICTORY_POOL_BLOCK_MB").ok().and_then(|v| v.trim().parse().ok())))
+    *SIZE.get_or_init(|| {
+        let asked = std::env::var("VICTORY_POOL_BLOCK_MB").ok().and_then(|v| v.trim().parse().ok());
+        let bytes = block_for(asked, crate::vram::small_card::block_bytes());
+        if asked.is_none() && crate::vram::small_card::on() {
+            tracing::info!(block_mb = bytes >> 20, "texture pool blocks of a small card (VICTORY_SMALL_CARD)");
+        }
+        bytes
+    })
 }
 
-/// [`block`] for a setting in MiB: 16, 32 or 64, 32 for anything else.
-fn block_for(mb: Option<u64>) -> u64 {
+/// [`block`] for a setting in MiB and what a small card's policy says: a
+/// size that is asked for (16, 32 or 64), else the small card's 16, else 32.
+fn block_for(mb: Option<u64>, small_card: Option<u64>) -> u64 {
     match mb {
         Some(mb @ (16 | 32 | 64)) => mb << 20,
-        _ => 32 << 20,
+        _ => small_card.unwrap_or(32 << 20),
     }
 }
 
@@ -1544,12 +1553,17 @@ mod tests {
 
     #[test]
     fn the_block_size_is_one_of_three() {
-        assert_eq!(block_for(None), 32 << 20);
-        assert_eq!(block_for(Some(32)), 32 << 20);
-        assert_eq!(block_for(Some(16)), 16 << 20);
-        assert_eq!(block_for(Some(64)), 64 << 20);
-        assert_eq!(block_for(Some(48)), 32 << 20);
-        assert_eq!(block_for(Some(8)), 32 << 20);
+        assert_eq!(block_for(None, None), 32 << 20);
+        assert_eq!(block_for(Some(32), None), 32 << 20);
+        assert_eq!(block_for(Some(16), None), 16 << 20);
+        assert_eq!(block_for(Some(64), None), 64 << 20);
+        assert_eq!(block_for(Some(48), None), 32 << 20);
+        assert_eq!(block_for(Some(8), None), 32 << 20);
+        // A small card run as one takes 16 MiB blocks, unless asked for one of
+        // the three sizes.
+        assert_eq!(block_for(None, Some(16 << 20)), 16 << 20);
+        assert_eq!(block_for(Some(32), Some(16 << 20)), 32 << 20);
+        assert_eq!(block_for(Some(64), Some(16 << 20)), 64 << 20);
         assert_eq!(spare_kept(BLOCK), SPARE_KEPT);
         assert_eq!(spare_kept(32 << 20), 2 * SPARE_KEPT);
         // The room kept as spares is bytes: twice the blocks of half the size.
