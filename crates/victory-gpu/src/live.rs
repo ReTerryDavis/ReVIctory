@@ -602,6 +602,15 @@ fn hide_cursor_changed() {
 /// in the menu.
 pub(crate) static FRAMEGEN: LiveBool = LiveBool::new("VICTORY_FSR_FRAMEGEN", crate::framegen::asked);
 
+/// FSR frame generation's interpolation on FFX's async compute queue
+/// (`allowAsyncWorkloads`) instead of in line with the drawing queue:
+/// `VICTORY_FSR_FRAMEGEN_ASYNC=1`; off by default. Measured with it off (4K,
+/// RX 6800): the card stood idle about 2.6 ms once a frame waiting for the
+/// interpolation, and that gap left when generation was switched off. Live:
+/// the configuration is given at every present. Not saved.
+pub(crate) static FRAMEGEN_ASYNC: LiveBool =
+    LiveBool::new("VICTORY_FSR_FRAMEGEN_ASYNC", || std::env::var_os("VICTORY_FSR_FRAMEGEN_ASYNC").is_some_and(|v| v == "1"));
+
 fn framegen_changed() {
     crate::overlay::save("fsr_framegen", if FRAMEGEN.get() { "1" } else { "0" });
 }
@@ -1182,6 +1191,13 @@ pub(crate) fn entries() -> &'static [Entry] {
             description: "AMD FSR or NVIDIA DLSS frame generation: generated frames between each two of the game's, from the PC upscaler's depth and motion vectors. Live once the run started with it (FFX or Streamline swap chain); otherwise from the next start. The game's HUD is kept out of interpolation (VICTORY_FRAMEGEN_HUDLESS). Remembered for the next runs.",
             kind: Kind::Bool(&FRAMEGEN),
             apply: Some(framegen_changed),
+        },
+        Entry {
+            group: "Frame generation",
+            label: "Frame generation on async compute",
+            description: "Experimental (AMD FSR): the generated frame is made on FFX's async compute queue beside the next frame's drawing, instead of the drawing queue waiting for it (about 2.6 ms a frame at 4K on an RX 6800). Switches at the next present. Watch generated frames for glitches.",
+            kind: Kind::Bool(&FRAMEGEN_ASYNC),
+            apply: None,
         },
         Entry {
             group: "Post-processing",
