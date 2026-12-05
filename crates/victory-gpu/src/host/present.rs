@@ -342,6 +342,9 @@ impl Meter {
             spans::line(frames);
             crate::shadow::back_line(frames);
             crate::shadow::kinds_line(frames);
+            if let Some(line) = crate::shadow::filter_line(frames) {
+                tracing::info!(target: victory_core::logging::STATS_TARGET, "{line}");
+            }
             #[cfg(feature = "diagnostics")]
             split_line(frames);
             {
