@@ -1061,6 +1061,34 @@ impl<'a> Lower<'a> {
     pub(super) fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
         const WHY: Why = "a wave-wide branch where not every lane runs";
         let any = self.x.st.wave_any.get(b).copied().flatten().ok_or("a wave-wide branch on a scalar condition")?;
+        if self.x.st.host_wide.contains(&b) {
+            // A loop's branch each host wave takes for itself: the host wave's
+            // own answer. Its lanes then leave the loop together and are one
+            // wave behind it; a host wave whose lanes are all done goes on
+            // while the other half of its console wave still loops, which
+            // changes nothing of theirs. "All" is asked as its opposite, the
+            // way the path below asks it, and a thread the console did not
+            // launch says nothing (partial groups).
+            let c = self.cur;
+            let mine = self.boolean(when, c)?;
+            let mut set = if any {
+                mine
+            } else {
+                let t = self.s.m.bool(true);
+                self.s.m.bin(c, Bin::Xor, mine, t)
+            };
+            if let Some(a) = self.partial_active {
+                set = self.s.m.bin(c, Bin::And, set, a);
+            }
+            let i1t = self.s.t.i1;
+            self.s.flags |= flags::WAVE_OPS;
+            let some = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[set]);
+            if any {
+                return Ok(some);
+            }
+            let zero = self.s.m.bool(false);
+            return Ok(self.s.m.cmp(c, pred::EQ, some, zero));
+        }
         if self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console {
             // The host's waves are the console's: the wave's own answer. The lanes that are
             // elsewhere have no bit set, as on the console, so "some lane" needs no one but
