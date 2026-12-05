@@ -3,6 +3,14 @@
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect.
+//!
+//! The stand-in pad is driven by the player's own bindings
+//! (`%LOCALAPPDATA%\revictory\bindings.ini`, [`bindings`]) when the keyboard
+//! and mouse layer is on (`VICTORY_MNK=1`, off by default): WASD move, I/J/K/L
+//! turn the camera, mouse look drives the right stick 1:1, the mouse's
+//! buttons and wheel are bound like keys. `VICTORY_MNK` unset or 0 (and a file that
+//! does not read) keeps the built-in keys; `VICTORY_KBM_GTA=1` keeps the old
+//! fixed GTA V layout and mouse look instead, as it was.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -20,8 +28,10 @@ use std::time::{Duration, Instant};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
+use bindings::{Bindings, Wheel};
 use victory_core::pad::{fallback_key, PadControl};
 
+mod bindings;
 mod hid;
 
 /// The documented errors.
@@ -67,7 +77,9 @@ const POLL: Duration = Duration::from_millis(8);
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C. The keys are
 /// [`victory_core::pad::fallback_key`]'s, which anything that shows a
-/// control to the player reads, so the input and the prompts agree.
+/// control to the player reads, so the input and the prompts agree. The
+/// player's own bindings (`bindings.ini`) replace this table when they load;
+/// it stays for a file that does not read, and `VICTORY_MNK=0`.
 const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (fallback_key(PadControl::Menu), MENU), // Esc
     (fallback_key(PadControl::View), VIEW), // Tab
@@ -85,11 +97,14 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (fallback_key(PadControl::RightStick), RIGHT_STICK),
 ];
 
-/// Opt-in GTA V PC-style keyboard bindings for the stand-in gamepad
-/// (`VICTORY_KBM_GTA=1`). Left stick stays W/A/S/D; right stick is driven by
-/// mouse look (toggled with F2 or `` ` `` / `~`) plus I/J/K/L fallback;
-/// triggers come from LMB (RT) and RMB (LT). `Host::keys()` reports specific
-/// left/right modifiers (`0xA0..=0xA5`) rather than generic `0x10..=0x12`.
+/// The fixed GTA V PC-style keyboard bindings (`VICTORY_KBM_GTA=1`), kept
+/// working as the older way to play with keyboard and mouse: the file-driven
+/// layer ([`bindings`]) replaces it when the file reads, and this table is
+/// what a run with `VICTORY_KBM_GTA=1` keeps when `VICTORY_MNK=0` or the file
+/// does not. Left stick stays W/A/S/D; right stick is driven by mouse look
+/// (toggled with F2 or `` ` `` / `~`) plus I/J/K/L fallback; triggers come
+/// from LMB (RT) and RMB (LT). `Host::keys()` reports specific left/right
+/// modifiers (`0xA0..=0xA5`) rather than generic `0x10..=0x12`.
 const GTA_BUTTONS: [(u8, u32); 26] = [
     (0x1B, MENU),           // Esc (also unlocks mouse look)
     (b'P', MENU),           // Pause / Map
@@ -273,15 +288,64 @@ fn parse_env_flag(value: &str) -> bool {
     )
 }
 
-/// GTA V PC-style keyboard + mouse stand-in pad (`VICTORY_KBM_GTA=1`).
-/// Off by default so the existing keyboard table and tests stay unchanged.
+/// The fixed GTA V layout as the older keyboard + mouse layer
+/// (`VICTORY_KBM_GTA=1`, deprecated): a run with `VICTORY_MNK=0` or a file
+/// that does not read keeps it instead of the player's bindings. Off by
+/// default, so a run with no keyboard and mouse has only
+/// [`FALLBACK_BUTTONS`].
 fn gta_kbm() -> bool {
     static ENABLED: LazyLock<bool> =
         LazyLock::new(|| std::env::var("VICTORY_KBM_GTA").is_ok_and(|v| parse_env_flag(&v)));
     *ENABLED
 }
 
-/// Mouse-look sensitivity multiplier for `VICTORY_KBM_GTA=1`
+/// The player's keyboard and mouse bindings (`bindings.ini`), read once and
+/// shared: the stand-in pad's keys, the mouse look's sensitivity, and the keys
+/// the title's prompts show ([`prompt_keys`]). `None` when the layer is off
+/// (`VICTORY_MNK=0`) or the file does not read.
+pub(crate) fn loaded_bindings() -> Option<&'static Bindings> {
+    static BINDINGS: LazyLock<Option<Bindings>> = LazyLock::new(bindings::load);
+    BINDINGS.as_ref()
+}
+
+/// What the title's button prompts show for each gamepad control when the
+/// player's own bindings drive the stand-in pad: every control's keys, first
+/// choice first, or the stand-in pad's key for one the file leaves unbound.
+/// `None` when the layer is off or the file does not read (the prompts then
+/// show the stand-in pad's own keys).
+pub fn prompt_keys() -> Option<Vec<(PadControl, Vec<u8>)>> {
+    loaded_bindings().map(Bindings::prompt_keys)
+}
+
+/// The wheel's notches, played back as short presses of its pseudo keys
+/// ([`bindings::WHEEL_UP`], [`bindings::WHEEL_DOWN`]) by the poll thread.
+static WHEEL: LazyLock<Mutex<Wheel>> = LazyLock::new(|| Mutex::new(Wheel::default()));
+
+/// Milliseconds since the wheel first played a notch, the clock its pulse
+/// timing runs on.
+fn wheel_clock_ms() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_millis() as u64
+}
+
+/// A `WM_MOUSEWHEEL` delta from the title's window procedure: queues the
+/// notches it completes while the player's bindings drive the stand-in pad.
+/// The wheel is the only input that arrives as a message rather than as state
+/// to poll.
+pub(crate) fn wheel_scroll(delta: i32) {
+    if loaded_bindings().is_some() && !overlay_captured() {
+        lock(&WHEEL).scroll(delta);
+    }
+}
+
+/// The wheel's pseudo key pressed now, if any (taken by the host with the
+/// mouse's buttons every poll).
+pub(crate) fn wheel_pulse() -> Option<u8> {
+    loaded_bindings()?;
+    lock(&WHEEL).poll(wheel_clock_ms())
+}
+
+/// Mouse-look sensitivity multiplier for the fixed GTA layout
 /// (`VICTORY_MOUSE_SENS`, default `1.0`).
 #[cfg(windows)]
 fn mouse_sens() -> f32 {
@@ -295,7 +359,15 @@ fn mouse_sens() -> f32 {
     *SENS
 }
 
-/// Invert mouse Y axis for `VICTORY_KBM_GTA=1` (`VICTORY_MOUSE_INVERT_Y=1`).
+/// The mouse look's speed for the player's bindings: the file's `Sensitivity`
+/// against the shipped default (0.135 turns as the old layer's 1.0 did), times
+/// `VICTORY_MOUSE_SENS` still.
+#[cfg(windows)]
+fn bindings_sens(bindings: &Bindings) -> f32 {
+    mouse_sens() * (bindings.sensitivity / bindings::DEFAULT_SENSITIVITY)
+}
+
+/// Invert mouse Y axis (`VICTORY_MOUSE_INVERT_Y=1`), for both layers.
 #[cfg(windows)]
 fn mouse_invert_y() -> bool {
     static INVERT: LazyLock<bool> =
@@ -345,30 +417,30 @@ impl MouseLook {
     }
 }
 
-/// Edge-captured state for `[LMB, RMB, MMB]` so holding a button on window
-/// chrome or in another app and dragging into the client area never fires
-/// triggers or buttons.
+/// Edge-captured state for `[LMB, RMB, MMB, XBUTTON1, XBUTTON2]` so holding a
+/// button on window chrome or in another app and dragging into the client area
+/// never fires triggers or buttons.
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct MouseButtons {
     seeded: bool,
-    prev: [bool; 3],
-    captured: [bool; 3],
+    prev: [bool; 5],
+    captured: [bool; 5],
 }
 
 #[cfg(any(windows, test))]
 impl MouseButtons {
     fn reset(&mut self) {
         self.seeded = false;
-        self.prev = [false; 3];
-        self.captured = [false; 3];
+        self.prev = [false; 5];
+        self.captured = [false; 5];
     }
 
-    fn update(&mut self, down: [bool; 3], eligible: bool) -> [bool; 3] {
+    fn update(&mut self, down: [bool; 5], eligible: bool) -> [bool; 5] {
         if !self.seeded {
             self.seeded = true;
             self.prev = down;
-            self.captured = [false; 3];
+            self.captured = [false; 5];
             return self.captured;
         }
         for ((&is_down, prev), captured) in down.iter().zip(&mut self.prev).zip(&mut self.captured) {
@@ -383,10 +455,34 @@ impl MouseButtons {
     }
 }
 
+/// The lock the automatic choice asks for: on while no physical pad is in use
+/// and the pause menu has not let the cursor go; `F2`/`` ` ``'s own choice
+/// over it.
+#[cfg(any(windows, test))]
+fn wanted_lock(user_lock: Option<bool>, pause_unlocked: bool, pad: bool) -> bool {
+    user_lock.unwrap_or(!pause_unlocked && !pad)
+}
+
+/// Lets the cursor go and forgets `F2`/`` ` ``'s lock choice, so
+/// [`wanted_lock`] cannot lock it again in the same poll. `Esc`/`P` use it
+/// with the pause menu; a failed cursor recenter uses it alone.
+#[cfg(any(windows, test))]
+fn forget_lock(user_lock: &mut Option<bool>) {
+    *user_lock = None;
+}
+
+/// Whether a mouse position is inside the window's client area
+/// (`(left, top, right, bottom)` in screen coordinates): only there does a
+/// press belong to the game, not to the title bar or a border.
+#[cfg(any(windows, test))]
+fn in_client_area((left, top, right, bottom): (i32, i32, i32, i32), x: i32, y: i32) -> bool {
+    (left..right).contains(&x) && (top..bottom).contains(&y)
+}
+
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct PadState {
+pub(crate) struct PadState {
     buttons: u32,
     left_trigger: f32,
     right_trigger: f32,
@@ -416,16 +512,39 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
-    /// Extra stand-in pad input from the mouse when `VICTORY_KBM_GTA=1`.
-    /// When `active` is false (a physical controller owns input), any active
-    /// mouse-look capture must be released without warping the cursor.
+    /// Extra stand-in pad input from the mouse when the fixed GTA layout or
+    /// the player's bindings are in use. When `active` is false (a physical
+    /// controller owns input), any active mouse-look capture must be released
+    /// without warping the cursor.
     fn mouse_pad(&mut self, _active: bool) -> PadState {
         PadState::default()
+    }
+    /// The virtual keys held on the mouse: its buttons (`0x01`, `0x02`,
+    /// `0x04`, `0x05`, `0x06`) and the wheel's pseudo keys
+    /// ([`bindings::WHEEL_UP`], [`bindings::WHEEL_DOWN`]), for the player's
+    /// bindings. A button counts only while the cursor is inside the window's
+    /// client area and the press began there. None while the title's window
+    /// lacks focus.
+    fn mouse_keys(&mut self) -> Vec<u8> {
+        Vec::new()
     }
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
     fallback_for(keys, gta_kbm())
+}
+
+/// The stand-in pad from the keys held: the player's bindings when they
+/// loaded, else the built-in table (the fixed GTA layout with
+/// `VICTORY_KBM_GTA=1`, [`FALLBACK_BUTTONS`] without). `mouse_keys` are the
+/// mouse's buttons and wheel, which the bindings can bind like keys.
+fn stand_in_pad(keys: &[KeyState], mouse_keys: &[u8], bindings: Option<&Bindings>) -> PadState {
+    let Some(bindings) = bindings else {
+        return fallback(keys);
+    };
+    bindings.pad(|vk| {
+        keys.iter().any(|key| key.virtual_key == vk) || mouse_keys.contains(&vk)
+    })
 }
 
 fn fallback_for(keys: &[KeyState], gta: bool) -> PadState {
@@ -675,6 +794,9 @@ pub struct Hub {
     source: Mutex<Box<dyn Source>>,
     /// The title sees one pad ([`one_pad`]).
     one_pad: bool,
+    /// The player's keyboard and mouse bindings for the stand-in pad
+    /// (`bindings.ini`); `None` in tests and when the layer is off.
+    bindings: Option<&'static Bindings>,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -698,7 +820,17 @@ fn now() -> u64 {
 }
 
 impl Hub {
+    /// A hub over a fake source, with no bindings (tests).
+    #[cfg(test)]
     fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
+        Hub::with_bindings(source, one_pad, None)
+    }
+
+    fn with_bindings(
+        source: Box<dyn Source>,
+        one_pad: bool,
+        bindings: Option<&'static Bindings>,
+    ) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
@@ -707,6 +839,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             source: Mutex::new(source),
             one_pad,
+            bindings,
             state: Mutex::new(State {
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -727,7 +860,7 @@ impl Hub {
 
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source, one_pad());
+        let hub = Hub::with_bindings(source, one_pad(), loaded_bindings());
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -750,7 +883,7 @@ impl Hub {
         let captured = overlay_captured();
         #[cfg(windows)]
         let phone_capturing = victory_gpu::phone_screen::is_capturing_input();
-        let (mut pads, keys, mut mouse) = {
+        let (mut pads, keys, mut mouse, mouse_keys) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| {
                 source.pad(slot).map(|mut pad| {
@@ -773,7 +906,15 @@ impl Hub {
             let keys = if captured { Vec::new() } else { source.keys() };
             let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
             let mouse = source.mouse_pad(stand_in_active && !captured);
-            (pads, keys, mouse)
+            // The mouse's buttons and wheel are bound like keys, so only the
+            // player's bindings ask for them (the fixed GTA layout reads its
+            // three in `mouse_pad`).
+            let mouse_keys = if self.bindings.is_some() && !captured {
+                source.mouse_keys()
+            } else {
+                Vec::new()
+            };
+            (pads, keys, mouse, mouse_keys)
         };
         if let Some(bench) = crate::bench::pad_state() {
             let synth = PadState {
@@ -791,9 +932,17 @@ impl Hub {
                     *pad = merged(*pad, synth);
                 }
         }
-        let events = self
-            .state()
-            .poll(&self.devices, self.one_pad, pads, keys, mouse);
+        let events = self.state().poll(
+            &self.devices,
+            self.one_pad,
+            pads,
+            StandIn {
+                keys,
+                mouse,
+                mouse_keys,
+                bindings: self.bindings,
+            },
+        );
         self.deliver(events);
     }
 
@@ -832,18 +981,31 @@ impl Hub {
     }
 }
 
+/// The stand-in pad's inputs for one poll: the keys held, the mouse's buttons
+/// and wheel (as virtual keys), and the player's bindings when they drive
+/// them.
+struct StandIn<'a> {
+    keys: Vec<KeyState>,
+    mouse: PadState,
+    mouse_keys: Vec<u8>,
+    bindings: Option<&'a Bindings>,
+}
+
 impl State {
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
         one_pad: bool,
         pads: [Option<PadState>; PADS],
-        keys: Vec<KeyState>,
-        mouse: PadState,
+        inputs: StandIn<'_>,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        let stand_in = merged(fallback(&keys), mouse);
+        let keys = inputs.keys;
+        let stand_in = merged(
+            stand_in_pad(&keys, &inputs.mouse_keys, inputs.bindings),
+            inputs.mouse,
+        );
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
@@ -1550,9 +1712,16 @@ mod host {
         /// pads), and which of them sits in each slot XInput leaves empty.
         hid: super::hid::Pads,
         hid_slots: [Option<u64>; PADS],
+        /// A physical pad was read in each slot at the last poll: the automatic
+        /// mouse look stays off while one is in use.
+        pad_slots: [bool; PADS],
         mouse_locked: bool,
         just_locked: bool,
         toggle_was_down: bool,
+        /// `F2`/`` ` `` chose the mouse look's state, over the automatic one.
+        user_lock: Option<bool>,
+        /// `Esc`/`P` let the cursor go with the pause menu, until `F2` again.
+        pause_unlocked: bool,
         anchor: (i32, i32),
         mouse_last_poll: Option<Instant>,
         mouse_look: MouseLook,
@@ -1626,6 +1795,7 @@ mod host {
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            self.pad_slots[slot] = false;
             #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
             let mut pad = match self.xinput(slot) {
                 Some(pad) => {
@@ -1660,6 +1830,7 @@ mod host {
                     }
                 }
             }
+            self.pad_slots[slot] = true;
             Some(pad)
         }
 
@@ -1704,7 +1875,7 @@ mod host {
 
         fn mouse_pad(&mut self, active: bool) -> PadState {
             // While the overlay menu is open, Free-Cam owns mouse look, or the
-            // in-world phone YouTube app is capturing input, pause GTA mouse-look
+            // in-world phone YouTube app is capturing input, pause mouse-look
             // recentering so the cursor stays free and never snaps to center.
             if victory_gpu::overlay::feed::menu_open()
                 || victory_gpu::overlay::feed::freecam_enabled()
@@ -1715,6 +1886,59 @@ mod host {
                 self.just_locked = self.mouse_locked;
                 return PadState::default();
             }
+            match super::loaded_bindings() {
+                Some(bindings) => self.bindings_mouse_pad(active, bindings),
+                None => self.gta_mouse_pad(active),
+            }
+        }
+
+        fn mouse_keys(&mut self) -> Vec<u8> {
+            // The buttons count only inside the window's client area, and only
+            // when the press began there ([`MouseButtons`]): a click on the
+            // title bar or a border, or one held from another window, is not
+            // the game's and must not fire a bound trigger or button.
+            let Some(hwnd) = foreground_window() else {
+                self.mouse_buttons.reset();
+                return Vec::new();
+            };
+            let Some(rect) = client_rect_screen(hwnd) else {
+                self.mouse_buttons.reset();
+                return Vec::new();
+            };
+            let mut pos = POINT::default();
+            // SAFETY: valid pointer to our initialized POINT.
+            if unsafe { GetCursorPos(&mut pos) } == 0 {
+                self.mouse_buttons.reset();
+                return Vec::new();
+            }
+            let key_down = |vk: i32| {
+                // SAFETY: plain async key state query.
+                unsafe { GetAsyncKeyState(vk) < 0 }
+            };
+            let captured = self.mouse_buttons.update(
+                [key_down(0x01), key_down(0x02), key_down(0x04), key_down(0x05), key_down(0x06)],
+                in_client_area(rect, pos.x, pos.y),
+            );
+            let mut held: Vec<u8> = [0x01u8, 0x02, 0x04, 0x05, 0x06]
+                .into_iter()
+                .zip(captured)
+                .filter(|&(_, down)| down)
+                .map(|(vk, _)| vk)
+                .collect();
+            // A wheel notch is a short press of its pseudo key, not a state.
+            if let Some(wheel) = super::wheel_pulse() {
+                held.push(wheel);
+            }
+            held
+        }
+    }
+
+    impl Host {
+        /// The mouse look and the mouse's buttons with the fixed GTA layout
+        /// (`VICTORY_KBM_GTA=1`, kept as the older way to play): F2/`` ` ``
+        /// toggles the look, the left button shoots (RT), the right aims (LT)
+        /// and the middle looks behind (R3).
+        fn gta_mouse_pad(&mut self, active: bool) -> PadState {
             if !gta_kbm() || !active {
                 self.disarm_mouse(foreground_window(), "stand-in inactive");
                 return PadState::default();
@@ -1767,51 +1991,17 @@ mod host {
                 .replace(now)
                 .map_or(POLL, |prev| now.saturating_duration_since(prev));
 
-            let (right_x, right_y) = if self.mouse_locked {
-                let cx = c_left + (c_right - c_left) / 2;
-                let cy = c_top + (c_bottom - c_top) / 2;
-                let (dx, dy) = if self.just_locked {
-                    self.just_locked = false;
-                    if let Some(anchor) = recenter_cursor(cx, cy) {
-                        self.anchor = anchor;
-                    } else {
-                        self.set_mouse_locked(false, Some(hwnd));
-                        self.mouse_look.reset();
-                        tracing::warn!("mouse look unlocked (cursor warp failed)");
-                    }
-                    (0, 0)
-                } else {
-                    let dx = pos.x - self.anchor.0;
-                    let dy = pos.y - self.anchor.1;
-                    if dx != 0 || dy != 0 {
-                        if let Some(anchor) = recenter_cursor(cx, cy) {
-                            self.anchor = anchor;
-                            (dx, dy)
-                        } else {
-                            self.set_mouse_locked(false, Some(hwnd));
-                            self.mouse_look.reset();
-                            tracing::warn!("mouse look unlocked (cursor warp failed)");
-                            (0, 0)
-                        }
-                    } else {
-                        (0, 0)
-                    }
-                };
-                if self.mouse_locked {
-                    self.mouse_look
-                        .step(dx, dy, dt, mouse_sens(), mouse_invert_y())
-                } else {
-                    (0.0, 0.0)
-                }
-            } else {
-                self.mouse_look.reset();
-                (0.0, 0.0)
-            };
+            let (right_x, right_y) = self.mouse_look_step(
+                hwnd,
+                (c_left, c_top, c_right, c_bottom),
+                pos,
+                dt,
+                mouse_sens(),
+            );
 
-            let in_client =
-                (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
-            let [lmb, rmb, mmb] = self.mouse_buttons.update(
-                [key_down(0x01), key_down(0x02), key_down(0x04)],
+            let in_client = in_client_area((c_left, c_top, c_right, c_bottom), pos.x, pos.y);
+            let [lmb, rmb, mmb, _, _] = self.mouse_buttons.update(
+                [key_down(0x01), key_down(0x02), key_down(0x04), false, false],
                 self.mouse_locked || in_client,
             );
             let mut pad = PadState {
@@ -1829,6 +2019,155 @@ mod host {
                 pad.buttons |= RIGHT_STICK; // MMB: Look behind / Special (R3)
             }
             pad
+        }
+
+        /// The mouse look with the player's bindings (`bindings.ini`): on by
+        /// itself while no physical pad is in use (F2/`` ` `` toggles it, Esc/P
+        /// let the cursor go with the pause menu), 1:1 with the file's
+        /// `Sensitivity`. The buttons and wheel are bound like keys by the
+        /// host ([`Source::mouse_keys`]), so they are not added here.
+        fn bindings_mouse_pad(
+            &mut self,
+            active: bool,
+            bindings: &super::bindings::Bindings,
+        ) -> PadState {
+            if !active {
+                self.disarm_mouse(foreground_window(), "stand-in inactive");
+                return PadState::default();
+            }
+            let Some(hwnd) = foreground_window() else {
+                self.disarm_mouse(None, "focus lost");
+                return PadState::default();
+            };
+
+            let key_down = |vk: i32| {
+                // SAFETY: plain async key state query.
+                unsafe { GetAsyncKeyState(vk) < 0 }
+            };
+            self.bindings_look_toggle(hwnd, &key_down);
+
+            let Some(rect) = client_rect_screen(hwnd) else {
+                self.disarm_mouse(Some(hwnd), "client unavailable");
+                return PadState::default();
+            };
+            let mut pos = POINT::default();
+            // SAFETY: valid pointer to our initialized POINT.
+            if unsafe { GetCursorPos(&mut pos) } == 0 {
+                self.disarm_mouse(Some(hwnd), "cursor query failed");
+                return PadState::default();
+            }
+
+            let now = Instant::now();
+            let dt = self
+                .mouse_last_poll
+                .replace(now)
+                .map_or(POLL, |prev| now.saturating_duration_since(prev));
+            let (right_x, right_y) =
+                self.mouse_look_step(hwnd, rect, pos, dt, super::bindings_sens(bindings));
+            PadState {
+                right_x,
+                right_y,
+                ..Default::default()
+            }
+        }
+
+        /// The mouse look's state with the player's bindings: the automatic
+        /// choice (on while no physical pad is in use, `Esc`/`P` off with the
+        /// pause menu) unless `F2`/`` ` `` chose one itself.
+        fn bindings_look_toggle(&mut self, hwnd: HWND, key_down: &impl Fn(i32) -> bool) {
+            let toggle_down = key_down(0x71) || key_down(0xC0);
+            if toggle_down && !self.toggle_was_down {
+                let next = !self.mouse_locked;
+                self.user_lock = Some(next);
+                if next {
+                    self.pause_unlocked = false;
+                }
+                self.set_mouse_locked(next, Some(hwnd));
+                self.just_locked = next;
+                self.mouse_look.reset();
+                tracing::info!(locked = next, "mouse look toggled");
+            }
+            self.toggle_was_down = toggle_down;
+
+            // Esc (0x1B) or P opens the pause menu and frees the mouse, so the
+            // user is never trapped in mouse-look mode; F2 takes it back. The
+            // user's own choice is forgotten, or it would lock again at once.
+            if self.mouse_locked && (key_down(0x1B) || key_down(i32::from(b'P'))) {
+                self.pause_unlocked = true;
+                forget_lock(&mut self.user_lock);
+                self.set_mouse_locked(false, Some(hwnd));
+                self.just_locked = false;
+                self.mouse_look.reset();
+                tracing::info!("mouse look unlocked (menu key)");
+            }
+
+            let pad = self.pad_slots.iter().any(|&in_use| in_use);
+            let want = wanted_lock(self.user_lock, self.pause_unlocked, pad);
+            if want != self.mouse_locked {
+                self.set_mouse_locked(want, Some(hwnd));
+                self.just_locked = want;
+                self.mouse_look.reset();
+                self.mouse_last_poll = None;
+                tracing::info!(
+                    locked = want,
+                    pad,
+                    "mouse look follows the keyboard and mouse layer"
+                );
+            }
+        }
+
+        /// One poll of the mouse look: turns the cursor's displacement from
+        /// the window's centre into right-stick velocity, recentering it when
+        /// the look is locked.
+        fn mouse_look_step(
+            &mut self,
+            hwnd: HWND,
+            (c_left, c_top, c_right, c_bottom): (i32, i32, i32, i32),
+            pos: POINT,
+            dt: Duration,
+            sens: f32,
+        ) -> (f32, f32) {
+            if !self.mouse_locked {
+                self.mouse_look.reset();
+                return (0.0, 0.0);
+            }
+            let cx = c_left + (c_right - c_left) / 2;
+            let cy = c_top + (c_bottom - c_top) / 2;
+            let (dx, dy) = if self.just_locked {
+                self.just_locked = false;
+                if let Some(anchor) = recenter_cursor(cx, cy) {
+                    self.anchor = anchor;
+                } else {
+                    self.set_mouse_locked(false, Some(hwnd));
+                    forget_lock(&mut self.user_lock);
+                    self.mouse_look.reset();
+                    tracing::warn!("mouse look unlocked (cursor warp failed)");
+                }
+                (0, 0)
+            } else {
+                let dx = pos.x - self.anchor.0;
+                let dy = pos.y - self.anchor.1;
+                if dx != 0 || dy != 0 {
+                    if let Some(anchor) = recenter_cursor(cx, cy) {
+                        self.anchor = anchor;
+                        (dx, dy)
+                    } else {
+                        self.set_mouse_locked(false, Some(hwnd));
+                        forget_lock(&mut self.user_lock);
+                        self.mouse_look.reset();
+                        tracing::warn!("mouse look unlocked (cursor warp failed)");
+                        (0, 0)
+                    }
+                } else {
+                    (0, 0)
+                }
+            };
+            if self.mouse_locked {
+                self.mouse_look
+                    .step(dx, dy, dt, sens, mouse_invert_y())
+            } else {
+                (0.0, 0.0)
+            }
         }
     }
 
@@ -2469,21 +2808,85 @@ mod tests {
         // Dragging a held button from outside (chrome / another app) into the
         // client area must not fire triggers until released and pressed fresh.
         let mut buttons = MouseButtons::default();
-        assert_eq!(buttons.update([true, false, false], true), [false; 3]);
-        assert_eq!(buttons.update([true, false, false], true), [false; 3]);
-        assert_eq!(buttons.update([false, false, false], true), [false; 3]);
-        assert_eq!(buttons.update([true, false, false], false), [false; 3]);
-        assert_eq!(buttons.update([true, false, false], true), [false; 3]);
-        assert_eq!(buttons.update([false, false, false], true), [false; 3]);
+        assert_eq!(buttons.update([true, false, false, false, false], true), [false; 5]);
+        assert_eq!(buttons.update([true, false, false, false, false], true), [false; 5]);
+        assert_eq!(buttons.update([false, false, false, false, false], true), [false; 5]);
+        assert_eq!(buttons.update([true, false, false, false, false], false), [false; 5]);
+        assert_eq!(buttons.update([true, false, false, false, false], true), [false; 5]);
+        assert_eq!(buttons.update([false, false, false, false, false], true), [false; 5]);
         assert_eq!(
-            buttons.update([true, false, true], true),
-            [true, false, true]
+            buttons.update([true, false, true, false, true], true),
+            [true, false, true, false, true]
         );
         assert_eq!(
-            buttons.update([true, false, true], false),
-            [true, false, true]
+            buttons.update([true, false, true, false, true], false),
+            [true, false, true, false, true]
         );
-        assert_eq!(buttons.update([false, false, false], false), [false; 3]);
+        assert_eq!(buttons.update([false, false, false, false, false], false), [false; 5]);
+    }
+
+    /// `Esc`/`P` with the pause menu, and a failed cursor recenter, both forget
+    /// `F2`/`` ` ``'s lock choice: the automatic choice decides from then on,
+    /// so the stale choice cannot lock the cursor again in the same poll.
+    /// `Esc`/`P` set `pause_unlocked` too, which keeps the cursor free.
+    #[test]
+    fn a_menu_or_recenter_unlock_forgets_the_lock_choice() {
+        let mut user_lock = Some(true);
+        assert!(wanted_lock(user_lock, false, false), "F2's choice wins");
+        // Esc/P: the pause menu has the cursor and the user's choice is gone.
+        let pause_unlocked = true;
+        forget_lock(&mut user_lock);
+        assert_eq!(user_lock, None);
+        assert!(!wanted_lock(user_lock, pause_unlocked, false));
+        // A failed recenter forgets it too.
+        let mut user_lock = Some(true);
+        forget_lock(&mut user_lock);
+        assert_eq!(user_lock, None);
+        // The automatic choice: on while no pad is in use and not paused.
+        assert!(wanted_lock(None, false, false));
+        assert!(!wanted_lock(None, false, true), "a pad keeps the look off");
+        assert!(!wanted_lock(None, true, false), "the pause menu keeps it off");
+        assert!(!wanted_lock(Some(false), false, false), "F2's off wins");
+    }
+
+    /// A mouse press belongs to the game only inside the window's client area;
+    /// a click on the title bar or a border is not the game's.
+    #[test]
+    fn mouse_presses_count_inside_the_client_area_only() {
+        let rect = (100, 100, 900, 700);
+        assert!(in_client_area(rect, 100, 100));
+        assert!(in_client_area(rect, 899, 699));
+        assert!(!in_client_area(rect, 99, 400), "left border");
+        assert!(!in_client_area(rect, 900, 400), "right border");
+        assert!(!in_client_area(rect, 400, 99), "title bar");
+        assert!(!in_client_area(rect, 400, 700), "bottom border");
+    }
+
+    #[test]
+    fn the_players_bindings_drive_the_stand_in_pad() {
+        let bindings = super::bindings::parse(super::bindings::DEFAULT_BINDINGS).unwrap();
+        // WASD move, Space jumps (A), the up arrow is the D-pad; Q takes cover.
+        let keys = vec![key(b'W'), key(0x20), key(0x26), key(b'Q')];
+        let pad = stand_in_pad(&keys, &[], Some(&bindings));
+        assert_eq!(pad.left_y, 1.0);
+        assert_ne!(pad.buttons & A, 0, "Space is A");
+        assert_ne!(pad.buttons & UP, 0, "the arrow is the D-pad");
+        assert_ne!(pad.buttons & RIGHT_SHOULDER, 0, "Q is RB");
+        // The mouse's buttons are bound like keys: the right one aims (LT).
+        let pad = stand_in_pad(&[], &[2], Some(&bindings));
+        assert_eq!(pad.left_trigger, 1.0);
+        // The camera's keys drive the right stick; a wheel notch is a key.
+        let keys = vec![key(b'I'), key(b'L')];
+        let pad = stand_in_pad(&keys, &[super::bindings::WHEEL_UP, 1], Some(&bindings));
+        assert_eq!((pad.right_x, pad.right_y), (1.0, 1.0));
+        assert_eq!(pad.right_trigger, 1.0);
+        // A file that names its own wheel binding still maps through it.
+        let custom = super::bindings::parse("DpadUp = WheelUp\nA = Space").unwrap();
+        let pad = stand_in_pad(&[], &[super::bindings::WHEEL_UP], Some(&custom));
+        assert_ne!(pad.buttons & UP, 0);
+        // Without the bindings the built-in stand-in pad's keys still work.
+        let legacy = stand_in_pad(&[key(b'C')], &[], None);
+        assert_eq!(legacy.right_trigger, 1.0, "C is the stand-in pad's RT");
     }
 
     #[test]
