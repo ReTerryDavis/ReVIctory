@@ -264,9 +264,15 @@ pub(crate) fn parse_update(body: &str) -> Vec<Update> {
     let Some(at) = body.find("\"achievements\"") else {
         return Vec::new();
     };
-    let rest = &body[at..];
+    let after = &body[at..];
+    let Some(list) = after.find('[') else {
+        return Vec::new();
+    };
+    let list = &after[list + 1..];
+    // The list's own end: a field after it is not one of its achievements.
+    let list = &list[..list_end(list)];
     let mut out = Vec::new();
-    for object in rest.split('{').skip(1) {
+    for object in list.split('{').skip(1) {
         let object = object.split('}').next().unwrap_or("");
         let Some(id) = field_number(object, "id") else {
             continue;
@@ -288,6 +294,29 @@ pub(crate) fn parse_update(body: &str) -> Vec<Update> {
         });
     }
     out
+}
+
+/// Where `list`'s first `]` outside a JSON string is (`list.len()`: none),
+/// its escapes taken into account.
+fn list_end(list: &str) -> usize {
+    let mut in_string = false;
+    let mut escaped = false;
+    for (at, c) in list.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+        } else if c == ']' {
+            return at;
+        }
+    }
+    list.len()
 }
 
 /// A field's number in a flat JSON object, written as a number or as text.
@@ -443,57 +472,100 @@ fn reach(update: &Update) {
     chime(all);
 }
 
-/// The card shown now, if one is; a reached one waiting takes the place of an
-/// expired one.
+impl State {
+    /// Seconds the card of `toast` stays up.
+    fn seconds(toast: &Toast) -> u64 {
+        if toast.entry.platinum { 12 } else { 8 }
+    }
+
+    /// The card on the picture now, if its time is not up.
+    fn shown_now(&self) -> Option<&Toast> {
+        let (toast, at) = self.shown.as_ref()?;
+        if at.elapsed() < Duration::from_secs(Self::seconds(toast)) {
+            Some(toast)
+        } else {
+            None
+        }
+    }
+
+    /// The card to draw now: the one shown while it lasts, else the next one
+    /// waiting. This takes nothing and starts no time: the panel asks every
+    /// frame, also while the menu or the picker is open and drawing is
+    /// suppressed, and only [`State::take`] when a card is really drawn may
+    /// start its countdown.
+    fn active(&self) -> Option<&Toast> {
+        self.shown_now().or_else(|| self.toasts.front())
+    }
+
+    /// The card to draw now, taking the next waiting one and starting its
+    /// time; only when it is drawn.
+    fn take(&mut self) -> Option<Toast> {
+        if let Some(toast) = self.shown_now() {
+            return Some(toast.clone());
+        }
+        let next = self.toasts.pop_front()?;
+        self.shown = Some((next.clone(), Instant::now()));
+        Some(next)
+    }
+}
+
+/// The card drawn now: the one shown while it lasts, else the next waiting
+/// one, whose time starts now. Only called when it is drawn; [`toast_active`]
+/// is the question "is a card on the picture", which takes nothing.
 pub(crate) fn toast() -> Option<Toast> {
     if !enabled() {
         return None;
     }
-    let mut s = lock();
-    if let Some((toast, at)) = &s.shown {
-        let seconds = if toast.entry.platinum { 12 } else { 8 };
-        if at.elapsed() < Duration::from_secs(seconds) {
-            return Some(toast.clone());
-        }
-        s.shown = None;
-    }
-    let next = s.toasts.pop_front()?;
-    s.shown = Some((next.clone(), Instant::now()));
-    Some(next)
+    lock().take()
 }
 
-/// Whether a card is on the picture now.
+/// The ID of the card drawn now, without taking it or starting its time: the
+/// panel draws again when it changes, so a reached one back to back with the
+/// one shown takes its place at once.
+pub(crate) fn active_toast_id() -> Option<u32> {
+    if !enabled() {
+        return None;
+    }
+    lock().active().map(|toast| toast.entry.id)
+}
+
+/// Whether a card is on the picture now, or one is waiting for it; a peek,
+/// taking nothing and starting no time.
 pub(crate) fn toast_active() -> bool {
-    toast().is_some()
+    active_toast_id().is_some()
 }
 
 /// The list with when each was reached (`None`: not yet); without a list,
-/// those reached.
+/// those reached. A list file that is only part of the title's still shows
+/// the reached ones it does not name.
 pub(crate) fn all() -> Vec<(Entry, Option<u64>)> {
     if !enabled() {
         return Vec::new();
     }
-    let s = lock();
-    if s.list.is_empty() {
-        return s
-            .earned
-            .iter()
-            .map(|(&id, &at)| {
-                (
-                    Entry {
-                        id,
-                        name: format!("#{id}"),
-                        ..Entry::default()
-                    },
-                    Some(at),
-                )
-            })
-            .collect();
-    }
-    s.list
+    visible(&lock())
+}
+
+/// [`all`]'s list for a state.
+fn visible(s: &State) -> Vec<(Entry, Option<u64>)> {
+    let mut out: Vec<(Entry, Option<u64>)> = s
+        .list
         .iter()
         .map(|e| (e.clone(), s.earned.get(&e.id).copied()))
-        .collect()
+        .collect();
+    for (&id, &at) in &s.earned {
+        if !s.list.iter().any(|e| e.id == id) {
+            out.push((
+                Entry {
+                    id,
+                    name: format!("#{id}"),
+                    ..Entry::default()
+                },
+                Some(at),
+            ));
+        }
+    }
+    out.sort_by_key(|(e, _)| e.id);
+    out
 }
 
 /// Reached of all, and their points of all.
@@ -703,6 +775,129 @@ mod tests {
             .map(|u| u.id)
             .collect();
         assert_eq!(reached, vec![3], "a part-done one is not an achievement");
+    }
+
+    #[test]
+    fn an_update_ends_with_its_own_list() {
+        // Whatever the body has after the achievements list is not one of
+        // them (this read on past the list's end before).
+        let body = r#"{"achievements":[{"id":3,"percentComplete":100}],"other":[{"id":9,"percentComplete":100}]}"#;
+        assert_eq!(
+            parse_update(body).iter().map(|u| u.id).collect::<Vec<_>>(),
+            vec![3]
+        );
+        // A bracket inside a name does not end the list early.
+        let body = r#"{"achievements":[{"id":4,"percentComplete":100,"name":"a ] name"},{"id":5,"percentComplete":100}]}"#;
+        assert_eq!(
+            parse_update(body).iter().map(|u| u.id).collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+    }
+
+    #[test]
+    fn a_reached_one_waits_behind_the_menu_and_does_not_expire() {
+        let mut s = State {
+            list: Vec::new(),
+            earned: BTreeMap::new(),
+            toasts: VecDeque::new(),
+            shown: None,
+        };
+        s.toasts.push_back(Toast {
+            entry: Entry {
+                id: 5,
+                name: "Waiting".to_owned(),
+                ..Entry::default()
+            },
+        });
+        // The panel asks "on the picture?" every frame, also while the menu
+        // or the picker is open and nothing is drawn: the card waits and its
+        // time does not start.
+        for _ in 0..10_000 {
+            assert!(s.active().is_some());
+        }
+        assert!(s.shown.is_none(), "a peek starts no time");
+        assert_eq!(s.toasts.len(), 1, "and takes nothing");
+        assert_eq!(s.take().map(|t| t.entry.id), Some(5));
+        assert!(s.shown.is_some(), "drawn at last, its time starts");
+    }
+
+    #[test]
+    fn a_card_back_to_back_takes_the_place_of_an_expired_one_at_once() {
+        let first = Toast {
+            entry: Entry {
+                id: 1,
+                name: "First".to_owned(),
+                ..Entry::default()
+            },
+        };
+        let second = Toast {
+            entry: Entry {
+                id: 2,
+                name: "Second".to_owned(),
+                ..Entry::default()
+            },
+        };
+        let mut s = State {
+            list: Vec::new(),
+            earned: BTreeMap::new(),
+            toasts: VecDeque::from([second]),
+            shown: Some((first, Instant::now() - Duration::from_secs(9))),
+        };
+        // The drawn one is the second as soon as the first runs out (8 s for
+        // a normal one): the panel records that ID, so it draws again at once
+        // instead of waiting for the numbers to change.
+        assert_eq!(s.active().map(|t| t.entry.id), Some(2));
+        assert_eq!(s.take().map(|t| t.entry.id), Some(2));
+        assert_eq!(s.active().map(|t| t.entry.id), Some(2));
+        assert_eq!(s.toasts.len(), 0);
+    }
+
+    #[test]
+    fn a_partial_list_still_shows_the_reached_ones_it_does_not_name() {
+        let s = State {
+            list: vec![
+                Entry {
+                    id: 1,
+                    name: "Listed one".to_owned(),
+                    ..Entry::default()
+                },
+                Entry {
+                    id: 2,
+                    name: "Not reached".to_owned(),
+                    ..Entry::default()
+                },
+            ],
+            earned: BTreeMap::from([(1, 100), (3, 300)]),
+            toasts: VecDeque::new(),
+            shown: None,
+        };
+        let list = visible(&s);
+        assert_eq!(
+            list.iter().map(|(e, _)| e.id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(list[0].0.name, "Listed one");
+        assert_eq!(list[1].1, None, "not reached yet");
+        assert_eq!(list[2].0.name, "#3");
+        assert_eq!(list[2].1, Some(300), "reached, though the list is partial");
+        // Without a list at all it is just the reached ones, as before.
+        let none = visible(&State {
+            list: Vec::new(),
+            earned: BTreeMap::from([(7, 700)]),
+            toasts: VecDeque::new(),
+            shown: None,
+        });
+        assert_eq!(
+            none,
+            vec![(
+                Entry {
+                    id: 7,
+                    name: "#7".to_owned(),
+                    ..Entry::default()
+                },
+                Some(700)
+            )]
+        );
     }
 
     #[test]
