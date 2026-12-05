@@ -241,9 +241,12 @@ pub struct Module {
     /// for factors it finds finite once every join is known
     /// (`opt::Module::legacy`).
     pub legacy: std::collections::HashSet<u32>,
-    /// `rawBufferLoad` instructions that read immutable constant buffers
-    /// (`VICTORY_PORT_CBV=1`): treated as `Effect::Pure` by the optimiser so
-    /// constant loads CSE across UAV stores and loops just like `cbufferLoadLegacy`.
+    /// `rawBufferLoad` instructions that read a place no store in the shader
+    /// can change: immutable constant buffers read raw (`VICTORY_PORT_CBV=1`),
+    /// and the host's page directory a lowering reads title memory through
+    /// (`victory-shader`'s `Lower::memory_lookup`). Treated as `Effect::Pure`
+    /// by the optimiser so the loads CSE across stores, barriers and loops
+    /// just like `cbufferLoadLegacy`.
     pub pure_reads: std::collections::HashSet<u32>,
     /// With [`Module::legacy`]: what the program reads is taken to be finite
     /// (`Module::finite_data`).
@@ -429,6 +432,16 @@ impl Module {
             && census::enabled()
         {
             self.tags.insert(i, tag);
+        }
+    }
+
+    /// Marks `v`, if it is an instruction, as a read of a place no store in
+    /// the shader can change ([`Module::pure_reads`]): the optimiser gives it
+    /// the effect of an arithmetic operation and reuses it across stores,
+    /// barriers and loops.
+    pub fn mark_pure(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.pure_reads.insert(i);
         }
     }
 

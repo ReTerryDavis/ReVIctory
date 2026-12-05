@@ -205,6 +205,14 @@ impl<'a> Lower<'a> {
             139,
             &[directory, at, iu, both, align],
         );
+        // The directory shaders read is the host's own copy on the card, which
+        // only the host's copies ahead of a submission change: an entry reads
+        // the same all through a dispatch, whatever the program stores (the
+        // fault note below, for one, which else parts every access from the one
+        // before it). So the entry of an address looked up before serves again.
+        // (PR #166 of lobomfz/VIctory-xmem, via the closed xmem-windows-ports
+        // branch: the load is one of the optimiser's pure reads.)
+        self.s.m.mark_pure(entry);
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
         let mask = k(self, !MEMORY_READ_ONLY);

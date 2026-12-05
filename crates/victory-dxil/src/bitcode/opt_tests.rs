@@ -536,6 +536,54 @@ fn raw_srv_reuse_requires_dominance_and_an_unbroken_memory_region() {
     }
 }
 
+/// The page directory a title-memory access is lowered through
+/// (`victory-shader`'s `Lower::memory_lookup`) is the host's copy on the
+/// card: a store a shader makes cannot change an entry, so the lowering marks
+/// its read pure (`Module::mark_pure`) and one lookup serves the next across
+/// a store on a branch (the fault note of a page without a copy is such a
+/// store). PR #166 of `lobomfz/VIctory-xmem`, via the closed
+/// `xmem-windows-ports` branch.
+#[test]
+fn a_read_marked_pure_is_reused_past_a_store_on_a_branch() {
+    for marked in [true, false] {
+        let Diamond {
+            k:
+                Kit {
+                    mut m,
+                    b,
+                    reads,
+                    writes,
+                    ..
+                },
+            other,
+            join,
+            x,
+            y,
+            ..
+        } = diamond();
+        let first = m.call(b, reads, vec![x, y]);
+        m.call(other, writes, vec![x, y]);
+        let second = m.call(join, reads, vec![x, y]);
+        let elsewhere = m.call(join, reads, vec![y, x]);
+        if marked {
+            for v in [first, second, elsewhere] {
+                m.mark_pure(v);
+            }
+        }
+        m.call(join, writes, vec![first, second]);
+        m.call(join, writes, vec![first, elsewhere]);
+        m.optimise(REUSE | LOADS);
+        assert_eq!(
+            stores(&m, join),
+            [
+                vec![first, if marked { first } else { second }],
+                vec![first, elsewhere]
+            ]
+        );
+        m.write();
+    }
+}
+
 #[test]
 fn a_join_of_one_value_and_two_equal_joins() {
     let Diamond {
