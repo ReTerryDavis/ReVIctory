@@ -59,6 +59,8 @@ pub mod framegen;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
+pub mod hardware;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod indirect;
@@ -78,6 +80,8 @@ mod land;
 mod ledger;
 pub mod list;
 mod live;
+#[cfg(windows)]
+pub mod log_zip;
 pub mod object;
 #[cfg(windows)]
 pub mod overlay;
@@ -143,6 +147,7 @@ mod watchdraw;
 pub mod recomp_mem;
 #[cfg(windows)]
 mod texback;
+pub mod zip;
 
 #[cfg(windows)]
 pub use cores::{title_named_processors, title_names_processors};
