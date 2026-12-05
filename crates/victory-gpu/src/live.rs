@@ -583,6 +583,22 @@ fn framegen_changed() {
     crate::overlay::save("fsr_framegen", if FRAMEGEN.get() { "1" } else { "0" });
 }
 
+/// NVIDIA DLSS Frame Generation multiplier (`VICTORY_DLSS_FG_MULT`: 2, 3, 4, 5
+/// or 6; default 2) as the run started with it, changed live in the menu. The
+/// driver-reported maximum is applied by [`crate::dlss::clamp_fg_multiplier`]
+/// where generation is set up (2x on RTX 40, up to 6x Multi Frame Gen on RTX 50).
+#[cfg(windows)]
+pub(crate) static DLSS_FG_MULT: LiveF32 =
+    LiveF32::new("VICTORY_DLSS_FG_MULT", || crate::dlss::fg_multiplier_at_start() as f32);
+#[cfg(not(windows))]
+pub(crate) static DLSS_FG_MULT: LiveF32 = LiveF32::new("VICTORY_DLSS_FG_MULT", || 2.0);
+
+/// Snaps the menu's slider to a whole multiplier: it is continuous, while
+/// Streamline takes `1..=5` frames to generate.
+fn fg_multiplier_changed() {
+    DLSS_FG_MULT.store(DLSS_FG_MULT.get().round().clamp(2.0, 6.0));
+}
+
 /// The menu's Cheats tab (`VICTORY_CHEATS` if set; else what the menu saved
 /// last; off by default). Saved when changed in the menu.
 pub(crate) static CHEATS: LiveBool = LiveBool::new("VICTORY_CHEATS", || match std::env::var_os("VICTORY_CHEATS") {
@@ -851,7 +867,7 @@ const fn number(value: &'static LiveF32, min: f32, max: f32, decimals: usize, un
 
 /// The switches the menu can change, in the order shown.
 pub(crate) fn entries() -> &'static [Entry] {
-    static ENTRIES: [Entry; 44] = [
+    static ENTRIES: [Entry; 45] = [
         Entry {
             group: "Lighting",
             label: "Indirect light",
@@ -1145,6 +1161,13 @@ pub(crate) fn entries() -> &'static [Entry] {
             description: "AMD FSR or NVIDIA DLSS frame generation: generated frames between each two of the game's, from the PC upscaler's depth and motion vectors. Live once the run started with it (FFX or Streamline swap chain); otherwise from the next start. The game's HUD is kept out of interpolation (VICTORY_FRAMEGEN_HUDLESS). Remembered for the next runs.",
             kind: Kind::Bool(&FRAMEGEN),
             apply: Some(framegen_changed),
+        },
+        Entry {
+            group: "Frame generation",
+            label: "DLSS multiplier",
+            description: "NVIDIA DLSS Frame Generation frames per game frame: 2x needs an RTX 40 or later; 3x to 6x (Multi Frame Gen) need an RTX 50. Applies live while the run started with DLSS frame generation, capped at what the card reports. Set the launcher choice for the next start.",
+            kind: number(&DLSS_FG_MULT, 2.0, 6.0, 0, "×"),
+            apply: Some(fg_multiplier_changed),
         },
         Entry {
             group: "Post-processing",

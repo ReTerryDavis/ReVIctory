@@ -693,15 +693,34 @@ pub fn fg_requested() -> bool {
     std::env::var_os("VICTORY_DLSS_FRAMEGEN").is_some_and(|v| v == "1")
 }
 
-/// Requested DLSS Frame Generation multiplier (`VICTORY_DLSS_FG_MULT`: 2, 3, or 4; default 2).
-pub fn fg_multiplier() -> u32 {
+/// Multiplier the run starts with: `VICTORY_DLSS_FG_MULT` takes 2, 3, 4, 5 or
+/// 6 (optionally with a trailing `x`); default 2.
+pub fn fg_multiplier_at_start() -> u32 {
     parse_fg_multiplier(std::env::var("VICTORY_DLSS_FG_MULT").ok().as_deref())
+}
+
+/// Requested DLSS Frame Generation multiplier now (2..=6), from the F1 menu's
+/// live value (`live::DLSS_FG_MULT`, itself starting at
+/// [`fg_multiplier_at_start`]). [`clamp_fg_multiplier`] applies the
+/// driver-reported maximum where generation is set up.
+pub fn fg_multiplier() -> u32 {
+    crate::live::DLSS_FG_MULT.get().round().clamp(2.0, 6.0) as u32
+}
+
+/// The multiplier the card actually allows: 2x through `max_gen + 1`x, where
+/// `max_gen` is Streamline's `num_frames_to_generate_max` (1 = 2x on RTX 40,
+/// up to 5 = 6x Multi Frame Gen on RTX 50). Cards without multi-frame support
+/// report 1, so a request of 3x..6x there clamps to 2x.
+pub fn clamp_fg_multiplier(requested: u32, max_gen: u32) -> u32 {
+    requested.clamp(2, max_gen.saturating_add(1).max(2))
 }
 
 pub fn parse_fg_multiplier(val: Option<&str>) -> u32 {
     match val.map(str::trim) {
         Some("3") | Some("3x") | Some("3X") => 3,
         Some("4") | Some("4x") | Some("4X") => 4,
+        Some("5") | Some("5x") | Some("5X") => 5,
+        Some("6") | Some("6x") | Some("6X") => 6,
         _ => 2,
     }
 }
@@ -788,7 +807,7 @@ pub fn fg_status_line() -> Option<(String, bool)> {
     let text = FG_STATUS_TEXT.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if fg_ready() {
         let state = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
-        let mult = fg_multiplier().min(state.dlssg_max_gen.saturating_add(1).max(2));
+        let mult = clamp_fg_multiplier(fg_multiplier(), state.dlssg_max_gen);
         let msg = if let Some(t) = text {
             t
         } else if state.dlssg_active {
@@ -1659,7 +1678,7 @@ impl DlssSwap {
         }
         RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).dlssg_max_gen = max_gen;
 
-        let mult = fg_multiplier().min(max_gen + 1);
+        let mult = clamp_fg_multiplier(fg_multiplier(), max_gen);
         tracing::info!(
             width = desc.Width,
             height = desc.Height,
@@ -1806,7 +1825,7 @@ impl DlssSwap {
         let generate = switched_on && dispatched && !token.is_null();
         let viewport = ffi::ViewportHandle::new(0);
         let want_gen = if generate {
-            fg_multiplier().saturating_sub(1).clamp(1, max_gen)
+            clamp_fg_multiplier(fg_multiplier(), max_gen).saturating_sub(1).clamp(1, max_gen)
         } else {
             0
         };
@@ -2207,9 +2226,33 @@ mod tests {
         assert_eq!(parse_fg_multiplier(Some("2")), 2);
         assert_eq!(parse_fg_multiplier(Some("3x")), 3);
         assert_eq!(parse_fg_multiplier(Some("4")), 4);
+        assert_eq!(parse_fg_multiplier(Some("5")), 5);
+        assert_eq!(parse_fg_multiplier(Some("5X")), 5);
+        assert_eq!(parse_fg_multiplier(Some("6x")), 6);
+        // Out of range or not a number: the 2x default.
+        for bad in ["0", "1", "7", "8", "-2", "two", "", "  "] {
+            assert_eq!(parse_fg_multiplier(Some(bad)), 2, "{bad:?}");
+        }
         assert_eq!(parse_dlss_preset(None), ffi::DLSS_PRESET_DEFAULT);
         assert_eq!(parse_dlss_preset(Some("K")), ffi::DLSS_PRESET_K);
         assert_eq!(parse_dlss_preset(Some("m")), ffi::DLSS_PRESET_M);
+    }
+
+    #[test]
+    fn clamps_the_multiplier_to_what_the_card_reports() {
+        // Streamline's `num_frames_to_generate_max`: 1 on RTX 40 (2x only),
+        // 2/3/4 on RTX 50 (3x/4x/5x), 5 for 6x Multi Frame Gen.
+        assert_eq!(clamp_fg_multiplier(2, 1), 2);
+        assert_eq!(clamp_fg_multiplier(3, 1), 2);
+        assert_eq!(clamp_fg_multiplier(6, 1), 2);
+        assert_eq!(clamp_fg_multiplier(6, 2), 3);
+        assert_eq!(clamp_fg_multiplier(6, 3), 4);
+        assert_eq!(clamp_fg_multiplier(6, 4), 5);
+        assert_eq!(clamp_fg_multiplier(6, 5), 6);
+        assert_eq!(clamp_fg_multiplier(3, 5), 3);
+        // Nothing known yet (the probe did not answer): the 2x floor.
+        assert_eq!(clamp_fg_multiplier(6, 0), 2);
+        assert_eq!(clamp_fg_multiplier(0, 5), 2);
     }
 
     #[test]

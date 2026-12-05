@@ -58,7 +58,7 @@
     to Series S** mode).
   - **NVIDIA (Work in Progress):** RTX 20+ (12 GB+ recommended; DLSS Super Resolution /
     DLAA requires RTX 20+, DLSS Frame Generation requires RTX 40+ for 2x or RTX 50+ for
-    3x/4x Multi Frame Gen with Windows Hardware-Accelerated GPU Scheduling enabled).
+    3x–6x Multi Frame Gen with Windows Hardware-Accelerated GPU Scheduling enabled).
 - **System RAM:** 32 GB minimum (**64 GB recommended**; recent memory cuts reduced
   working set by ~10 GiB and private commit by ~7.5 GiB).
 - **Windows Pagefile:** **32 GB+ recommended** to avoid commit-limit stutter spikes and
@@ -155,7 +155,7 @@ with `scripts\play.ps1` (enforced by unit tests). Navigate with `Q`/`E` (tabs), 
     Output Summary** (`Output`, `Hor+ Patch`, `Render Target`, `Shader Cache`).
   - **Upscaling & Quality:** Upscaler tier (`Off`, `Native AA`, `Quality`, `Balanced`,
     `Performance`, `Ultra Performance`), engine (`FSR 4`, `FSR 3.1`, and `NVIDIA DLSS` on
-    NVIDIA), frame generation (`FSR 4`, `FSR 3.1`, `DLSS FG 2x/3x/4x` on NVIDIA), ray
+    NVIDIA), frame generation (`FSR 4`, `FSR 3.1`, `DLSS FG 2x–6x` on NVIDIA), ray
     tracing, and PC High quality preset — synced live with the in-game `F1` drawer.
   - **Engine & Memory:** Fast / Safe / Defaults presets, worker thread scaling, expandable
     advanced toggles (fast renderer, streaming limits, software page table, extra GPU
@@ -193,7 +193,7 @@ in the `F1` menu).
 | `-Fsr3 <preset>` | Force AMD FSR 3.1 explicitly (same presets; works in both Series X and Series S) |
 | `-FrameGen` | Enable AMD FSR frame generation alongside `-Fsr4K` / `-Fsr3` |
 | `-Dlss <preset>` | NVIDIA DLSS Super Resolution / DLAA (`native`, `quality`, `balanced`, `performance`, `ultra-performance`) |
-| `-DlssFrameGen` (`-DlssFgMult 2\|3\|4`) | NVIDIA DLSS Frame Generation + Reflex (2x RTX 40+, 3x/4x MFG RTX 50+) |
+| `-DlssFrameGen` (`-DlssFgMult 2\|3\|4\|5\|6`) | NVIDIA DLSS Frame Generation + Reflex (2x RTX 40+, 3x–6x MFG RTX 50+; clamped to the card's reported maximum) |
 | `-DualSense` / `-DualShock` | Enable PS5 DualSense triggers, light bar & USB haptics (`-DualSense`) or DualShock 4 light bar (`-DualShock`) |
 | `-Console series-x\|series-s` | Console model reported to the title (Series S caps output at 1920×1080 and supports PC FSR/FG) |
 | `-Borderless` | Borderless fullscreen window |
@@ -297,7 +297,7 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
 # Force AMD FSR 3.1 explicitly (also works with -Console series-s at 1080p)
 .\scripts\play.ps1 -Exe <exe> -Log -Fsr3 quality -FrameGen
 
-# NVIDIA DLSS / DLAA + DLSS Frame Generation (2x / 3x / 4x)
+# NVIDIA DLSS / DLAA + DLSS Frame Generation (2x / 3x / 4x / 5x / 6x)
 .\scripts\play.ps1 -Exe <exe> -Log -Dlss quality -DlssFrameGen -DlssFgMult 2
 ```
 
@@ -305,7 +305,13 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
   and the minimap out of interpolation. In **Series S** mode, the UI sits on a separate
   overlay plane, so both FidelityFX and DLSS frame generation use the base display plane
   directly as the HUD-less source.
-- **Live changes (`F1`):** Frame generation on/off, FSR 3.1 ↔ 4, and frame cap apply
+- **DLSS Frame Generation multiplier (`-DlssFgMult 2`..`6`,
+  `VICTORY_DLSS_FG_MULT`):** 2x needs an RTX 40 or later; 3x–6x Multi Frame Gen needs
+  an RTX 50. The runtime clamps the request to what the card reports it can do
+  (`dlssg_max_gen + 1`), so on an RTX 40 a 3x–6x choice still runs at 2x. Raises the
+  **shown** frame rate, not the title's own, and costs GPU time and VRAM.
+- **Live changes (`F1`):** Frame generation on/off, the DLSS multiplier (2x–6x, while
+  the run started with DLSS frame generation), FSR 3.1 ↔ 4, and frame cap apply
   immediately; changing upscaler profile (`native`..`ultra-performance` or `off`) takes
   effect on the next launch.
 - **Pacing tip:** For smooth frame-gen pacing, cap the base frame rate at half your

@@ -1892,6 +1892,15 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
         entry_row(ui, state, e, Some(fg_sub), inspector);
     }
 
+    // 2b. DLSS Frame Generation multiplier: 2x..6x, live once generation is on.
+    // (Only when this run asked for DLSS FG; AMD FSR FG is 2x only.)
+    if crate::dlss::fg_requested()
+        && let Some(e) = crate::live::entries().iter().find(|e| e.name() == "VICTORY_DLSS_FG_MULT")
+    {
+        let sub = format!("Now {}x", crate::dlss::fg_multiplier());
+        entry_row(ui, state, e, Some((sub.as_str(), DIM)), inspector);
+    }
+
     // 3. Upscaler Quality dropdown (shows active DLSS/FSR cleanly).
     let prof_idx = FSR_PROFILES.iter().position(|(k, _)| *k == picked.0).unwrap_or(0);
     let upscaler_sub = format!("Active: {active_upscaler}");

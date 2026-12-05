@@ -133,7 +133,8 @@ pub(super) struct Choices {
     pub framegen: bool,
     /// Frame generation by FSR 3.1 where FSR 4's is offered too.
     pub framegen_3: bool,
-    /// NVIDIA DLSS Frame Generation multiplier: `0` = AMD FSR FG, `2`/`3`/`4` = DLSS FG 2x/3x/4x.
+    /// NVIDIA DLSS Frame Generation multiplier: `0` = AMD FSR FG, `2`..`6` = DLSS FG 2x..6x
+    /// (Multi Frame Gen above 2x needs an RTX 50; the runtime clamps to the card's maximum).
     pub dlss_fg: u8,
     /// Milliseconds, as `VICTORY_FRAME_INTERVAL_MS` takes them.
     pub cap: String,
@@ -388,7 +389,7 @@ impl Choices {
         c.framegen_3 = on("framegen_3", c.framegen_3);
         if let Some(v) = own.get("dlss_fg").and_then(|v| v.parse::<u8>().ok()) {
             c.dlss_fg = match v {
-                2..=4 => v,
+                2..=6 => v,
                 _ => 0,
             };
         }
@@ -445,7 +446,7 @@ impl Choices {
         let bit = |b: bool| if b { "1" } else { "0" };
         let inplace = self.inplace.min(2).to_string();
         let dlss_fg = match self.dlss_fg {
-            2..=4 => self.dlss_fg.to_string(),
+            2..=6 => self.dlss_fg.to_string(),
             _ => "0".to_owned(),
         };
         let threads = THREAD_PROFILES.get(self.threads).map_or("auto", |(k, _)| *k);
@@ -559,7 +560,7 @@ impl Choices {
             set("VICTORY_FSR_FRAMEGEN", "0");
         }
         if dlss_fg_on {
-            set("VICTORY_DLSS_FG_MULT", &self.dlss_fg.clamp(2, 4).to_string());
+            set("VICTORY_DLSS_FG_MULT", &self.dlss_fg.clamp(2, 6).to_string());
         }
         if self.framegen_3 {
             set("VICTORY_FRAMEGEN_VERSION", "3");
@@ -769,6 +770,29 @@ mod tests {
         assert_eq!(amd.settings(false)["VICTORY_NVIDIA"], "0");
         assert_eq!(amd.settings(false)["VICTORY_DLSS"], "0");
         assert_eq!(amd.settings(false)["VICTORY_DLSS_FRAMEGEN"], "0");
+    }
+
+    #[test]
+    fn dlss_fg_multiplier_takes_two_through_six() {
+        // The launcher file keeps each offered multiplier, and reads it back.
+        for mult in 2..=6u8 {
+            let c = Choices::read(&format!("nvidia=1\ndlss_fg={mult}\n"), "");
+            assert_eq!(c.dlss_fg, mult);
+            assert_eq!(Choices::read(&c.own(), "").dlss_fg, mult);
+        }
+        // 0/1/7 and junk are not offered (older files, hand edits): back to AMD FSR FG.
+        for bad in ["0", "1", "7", "x"] {
+            let c = Choices::read(&format!("nvidia=1\ndlss_fg={bad}\n"), "");
+            assert_eq!(c.dlss_fg, 0, "{bad:?} is not offered");
+        }
+        // The run gets the chosen multiplier, clamped to 2..=6 for the child's env.
+        let nv = Choices::default_for(Some(GpuVendor::Nvidia));
+        for (chosen, sent) in [(2u8, "2"), (4, "4"), (5, "5"), (6, "6")] {
+            let c = Choices { fsr: 1, framegen: true, dlss_fg: chosen, ..nv.clone() };
+            assert_eq!(c.settings(false)["VICTORY_DLSS_FG_MULT"], sent);
+        }
+        let c = Choices { fsr: 1, framegen: true, dlss_fg: 9, ..nv };
+        assert_eq!(c.settings(false)["VICTORY_DLSS_FG_MULT"], "6");
     }
 
     #[test]

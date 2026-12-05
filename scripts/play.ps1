@@ -16,8 +16,9 @@
 # -Dlss         NVIDIA DLSS Super Resolution (quality/balanced/performance -> 4K) via Streamline SDK DLLs in
 #               bin\streamline (or VICTORY_STREAMLINE_DIR / [paths].streamline_dir). Falls back to FSR 3.1 if
 #               not on an NVIDIA RTX GPU.
-# -DlssFrameGen NVIDIA DLSS Frame Generation (+ Reflex, requires RTX 40/50 + Windows HAGS). Use -DlssFgMult 2|3|4
-#               for 2x (RTX 40+) or 3x/4x Multi Frame Generation (RTX 50+). Implies -Dlss quality if no profile given.
+# -DlssFrameGen NVIDIA DLSS Frame Generation (+ Reflex, requires RTX 40/50 + Windows HAGS). Use -DlssFgMult 2|3|4|5|6
+#               for 2x (RTX 40+) or 3x-6x Multi Frame Generation (RTX 50+; the runtime clamps to the card's max). Implies
+#               -Dlss quality if no profile given.
 # -FrameGen     with -Fsr3/-Fsr4K: AMD's FSR frame generation, a frame made between each two of the title's
 #               (VICTORY_FSR_FRAMEGEN=1; README.md, "Frame generation"). Needs amd_fidelityfx_framegeneration_dx12.dll
 #               next to the upscaler's DLL, from the same AMD FSR SDK 2.4.0 (Kits\FidelityFX\signedbin); without
@@ -152,7 +153,7 @@ param(
     [ValidateSet('native', 'quality', 'balanced', 'performance', 'ultra-performance')][string]$Dlss,
     [switch]$FrameGen,
     [switch]$DlssFrameGen,
-    [ValidateSet('2', '3', '4')][string]$DlssFgMult = '2',
+    [ValidateSet('2', '3', '4', '5', '6')][string]$DlssFgMult = '2',
     [switch]$Borderless,
     [switch]$SkipIntro,
     [switch]$DualSense,
