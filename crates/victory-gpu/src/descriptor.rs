@@ -890,22 +890,29 @@ pub(crate) fn release_dynamic_batch(ranges: &[(usize, u32, u32)]) {
         return;
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut last: (usize, Option<&host::HostHeap>) = (0, None);
-    for &(heap, first, n) in ranges {
-        let host = if heap == last.0 {
-            last.1
-        } else {
-            let found = heaps
-                .iter()
-                .any(|&(_, _, h)| h == heap)
-                // SAFETY: registered heaps are live (removed when dropped).
-                .then(|| unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref))
-                .flatten();
-            last = (heap, found);
-            found
-        };
+    let mut batch: Vec<(u32, u32)> = Vec::new();
+    let mut i = 0;
+    while i < ranges.len() {
+        let heap = ranges[i].0;
+        let start = i;
+        i += 1;
+        while i < ranges.len() && ranges[i].0 == heap {
+            i += 1;
+        }
+        let host = heaps
+            .iter()
+            .any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            .then(|| unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref))
+            .flatten();
         if let Some(host) = host {
-            host.release(first, n);
+            if i - start == 1 {
+                host.release(ranges[start].1, ranges[start].2);
+            } else {
+                batch.clear();
+                batch.extend(ranges[start..i].iter().map(|&(_, first, n)| (first, n)));
+                host.release_batch(&batch);
+            }
         }
     }
 }
