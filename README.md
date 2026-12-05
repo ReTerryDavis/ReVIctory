@@ -332,6 +332,21 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
   mapped windows 5% below the residency sweep line so live bindless textures aren't
   evicted, repacks half-empty blocks, and uses neutral stand-ins (never stale textures or
   zeroed occlusion images) while a surface loads.
+- **Shared-memory pressure (`VICTORY_SEGMENT_TIGHT`, off by default):** strictly
+  opt-in. Set it to a percent of the adapter's shared (NON_LOCAL) aperture budget
+  (`1`–`100`; `92` is the threshold it was designed around) to react when a card's
+  own memory is oversubscribed and it spills into the PC's memory: while the
+  system's use of that aperture is above the percent (it must fall below
+  `percent − 10` to recover, sampled at most every 100 ms), submissions sent ahead
+  trim the idle lists and preludes and settle the flights in the air — at most once
+  per 250 ms and never twice for one submission, so the pipeline is not drained on
+  every submit — so they do not hold command allocators the title's own allocations
+  need. A crossing either way is logged once. Unset or `0` disables it with no
+  sampling at all. On an 8 GB card whose own memory is oversubscribed, the fork
+  community safe preset sets `VICTORY_SEGMENT_TIGHT=85` so the reaction starts
+  earlier. This is still a candidate, not a verified win: it has not been soaked on
+  a card that spills to `NON_LOCAL`, and real frame-time data on such a card is
+  still the gate before it ships on by default.
 - **Recent RAM cuts:** Reduced process working set by ~10 GiB and private commit by
   ~7.5 GiB via tighter backing pools, write-watched big-block allocation, and optional
   read-only page eviction.
