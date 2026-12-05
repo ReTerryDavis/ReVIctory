@@ -1,4 +1,4 @@
-//! `gameinput.dll`: input devices from the host. Gamepads come from XInput
+﻿//! `gameinput.dll`: input devices from the host. Gamepads come from XInput
 //! (host slots 0-3); while none is connected, the keyboard drives one
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
@@ -90,22 +90,20 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
 /// mouse look (toggled with F2 or `` ` `` / `~`) plus I/J/K/L fallback;
 /// triggers come from LMB (RT) and RMB (LT). `Host::keys()` reports specific
 /// left/right modifiers (`0xA0..=0xA5`) rather than generic `0x10..=0x12`.
-const GTA_BUTTONS: [(u8, u32); 26] = [
+const GTA_BUTTONS: [(u8, u32); 24] = [
     (0x1B, MENU),           // Esc (also unlocks mouse look)
     (b'P', MENU),           // Pause / Map
     (b'V', VIEW),           // Change camera perspective
-    (0xA0, A),              // Left Shift: Sprint
-    (0xA1, A),              // Right Shift: Sprint
+    (0xA0, LEFT_STICK),     // Left Shift: Sprint / Horn (L3)
+    (0xA1, LEFT_STICK),     // Right Shift: Sprint / Horn (L3)
     (0x0D, A),              // Enter: Confirm (menus)
-    (0x20, X),              // Space: Jump / Climb / Vault
+    (0x20, A),              // Space: Jump / Climb / Vault / Handbrake
     (b'X', X),              // X fallback
     (b'R', B),              // Reload / Melee
     (0x08, B),              // Backspace: Back / Cancel (menus)
     (b'F', Y),              // Enter / Exit vehicle
     (0x09, LEFT_SHOULDER),  // Tab: Weapon wheel (LB)
     (b'Q', RIGHT_SHOULDER), // Q: Take cover / Handbrake (RB)
-    (0xA2, LEFT_STICK),     // Left Ctrl: Crouch / Stealth / Horn (L3)
-    (0xA3, LEFT_STICK),     // Right Ctrl: Crouch / Stealth / Horn (L3)
     (b'C', RIGHT_STICK),    // C: Look behind / Special (R3)
     (0x14, RIGHT_STICK),    // Caps Lock: Special (R3)
     (b'H', RIGHT_STICK),    // H fallback (R3)
@@ -539,6 +537,8 @@ struct Slot {
     connected: bool,
     sequence: u64,
     history: VecDeque<Ref>,
+    /// The last pad this slot carried, for the KeyHint panel.
+    pad: PadState,
 }
 
 struct State {
@@ -656,12 +656,27 @@ impl Hub {
                     *pad = merged(*pad, synth);
                 }
         }
+        // The stand-in pad as this poll leaves it, for the KeyHint panel:
+        // the title's own reading comes last, so a key it still holds is
+        // still lit here.
         let events = self
             .state()
             .poll(&self.devices, self.one_pad, pads, keys, mouse);
+        if !captured
+            && let Some(shown) = self.state().first_shown_pad(self.one_pad)
+        {
+            victory_gpu::overlay::feed::publish_pad(
+                shown.buttons,
+                shown.left_trigger,
+                shown.right_trigger,
+                shown.left_x,
+                shown.left_y,
+                shown.right_x,
+                shown.right_y,
+            );
+        }
         self.deliver(events);
     }
-
     /// Runs callbacks, never under our lock: they call back into us. One
     /// unregistered since the event was taken does not run, and
     /// `UnregisterCallback` waits for one that runs.
@@ -698,6 +713,15 @@ impl Hub {
 }
 
 impl State {
+    /// The pad the title reads first — the one pad, or the first host pad
+    /// that is there — as the last poll left it.
+    fn first_shown_pad(&self, one_pad: bool) -> Option<PadState> {
+        if one_pad {
+            return Some(self.slots[FALLBACK].pad);
+        }
+        self.slots[..PADS].iter().find(|s| s.connected).map(|s| s.pad)
+    }
+
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
@@ -738,6 +762,9 @@ impl State {
         let slot = &mut self.slots[index];
         let was = slot.connected;
         slot.connected = value.is_some();
+        if let Some(Value::Pad(pad)) = value {
+            slot.pad = pad;
+        }
         if let Some(value) = value
             && (!was || slot.history.back().is_none_or(|r| r.value != value))
         {
@@ -1065,7 +1092,7 @@ fn forget(this: This, token: u64) {
 extern "system" fn stop_callback(this: This, token: u64) {
     forget(this, token);
 }
-/// Stops the callback, then waits up to `timeout` µs for a call of it that
+/// Stops the callback, then waits up to `timeout` Вµs for a call of it that
 /// is running; false on time-out, or from inside that callback (it cannot
 /// wait for itself), as documented. Either way it is never called again.
 extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> bool {
@@ -2219,13 +2246,14 @@ mod tests {
     fn gta_kbm_maps_pc_style_keys_and_smooths_mouse_look() {
         let keys = vec![
             key(b'W'),
-            key(0xA0), // Left Shift -> A (Sprint)
-            key(0x20), // Space -> X (Jump)
+            key(0xA0), // Left Shift -> L3 (Sprint / Horn)
+            key(0x20), // Space -> A (Jump / Handbrake)
+            key(b'X'), // X -> X (Punch / Reload)
             key(b'R'), // R -> B (Reload)
             key(b'F'), // F -> Y (Enter/Exit vehicle)
             key(0x09), // Tab -> LB (Weapon wheel)
             key(b'Q'), // Q -> RB (Cover)
-            key(0xA2), // Left Ctrl -> L3 (Crouch)
+            key(0xA2), // Left Ctrl has no gamepad button
             key(b'C'), // C -> R3 (Look behind), not RT
             key(b'E'), // E -> D-pad Right (Interact)
             key(b'Z'), // Z -> D-pad Down (Minimap), not LT

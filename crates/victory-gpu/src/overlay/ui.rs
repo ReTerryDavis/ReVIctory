@@ -1847,6 +1847,30 @@ fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspect
         };
     }
 
+    section_label(ui, "KeyHint");
+    let mut keyhint_on = super::keyhint_shown();
+    let keyhint_active = glass_row(
+        ui,
+        state,
+        "overlay.keyhint_shown",
+        "Keys of what you are doing",
+        Some(("Hotkey: F4 В· on foot, driving, riding, boating, flying", DIM)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        keyhint_on,
+        |ui| {
+            if vice_toggle(ui, &mut keyhint_on).changed() {
+                super::set_keyhint(keyhint_on);
+            }
+        },
+    );
+    if keyhint_active {
+        *inspector = InspectorInfo {
+            title: "KeyHint".to_owned(),
+            body: "Shows the keys that mean something right now вЂ” on foot, at the wheel, on a bike, in a boat or in the air вЂ” at the bottom of the picture. F4 shows and hides it; the choice is saved in overlay.txt.".to_owned(),
+            reset_entry: None,
+        };
+    }
+
     let cur_style = crate::live::hud_style();
     let style_active = glass_row(
         ui,

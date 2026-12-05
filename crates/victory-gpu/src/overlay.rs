@@ -20,6 +20,7 @@
 
 pub mod feed;
 pub mod input;
+pub(crate) mod keyhint;
 pub(crate) mod paint;
 pub mod picker;
 #[cfg(all(test, feature = "diagnostics"))]
@@ -154,6 +155,46 @@ pub(crate) fn toggle_hud() {
     let shown = !HUD.fetch_xor(true, Relaxed);
     save("hud_shown", if shown { "1" } else { "0" });
     tracing::info!(shown, "overlay: the HUD (F3)");
+}
+
+/// The KeyHint panel is shown.
+static KEYHINT: AtomicBool = AtomicBool::new(false);
+
+/// Resolves whether the KeyHint panel starts shown: `VICTORY_KEYHINT` wins;
+/// otherwise the `keyhint_shown` setting in `overlay.txt`, shown when
+/// neither says otherwise (it is the point of the panel).
+fn keyhint_at_start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let off = |v: &str| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false");
+        let on = match std::env::var_os("VICTORY_KEYHINT") {
+            Some(v) => !off(&v.to_string_lossy()),
+            None => saved("keyhint_shown").as_deref().is_none_or(|v| !off(v)),
+        };
+        KEYHINT.store(on, Relaxed);
+    });
+}
+
+/// Whether the KeyHint panel is shown (F4).
+pub(crate) fn keyhint_shown() -> bool {
+    keyhint_at_start();
+    enabled() && KEYHINT.load(Relaxed)
+}
+
+/// Sets the KeyHint panel's visibility and persists it to `overlay.txt`.
+pub(crate) fn set_keyhint(shown: bool) {
+    keyhint_at_start();
+    if KEYHINT.swap(shown, Relaxed) != shown {
+        save("keyhint_shown", if shown { "1" } else { "0" });
+        tracing::info!(shown, "overlay: the KeyHint panel (F4)");
+    }
+}
+
+pub(crate) fn toggle_keyhint() {
+    keyhint_at_start();
+    let shown = !KEYHINT.fetch_xor(true, Relaxed);
+    save("keyhint_shown", if shown { "1" } else { "0" });
+    tracing::info!(shown, "overlay: the KeyHint panel (F4)");
 }
 
 pub(crate) fn set_menu(open: bool) {

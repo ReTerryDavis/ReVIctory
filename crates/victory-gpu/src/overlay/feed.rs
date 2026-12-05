@@ -1093,6 +1093,132 @@ pub fn take_title_settings_request() -> Option<Vec<(&'static str, u32)>> {
     REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+/// What the player is doing right now, as the title's own state says
+/// (`victory_hle::keyhint`): the KeyHint panel shows the keys of that
+/// context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Controls {
+    /// On foot.
+    Foot = 0,
+    /// In a car, truck, van, or other road vehicle.
+    Car = 1,
+    /// On a motorcycle, scooter, or bicycle.
+    Bike = 2,
+    /// In a boat.
+    Boat = 3,
+    /// In a helicopter or a plane.
+    Air = 4,
+}
+
+static CONTROLS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// The title has a player in its world (not the profile picker, not a
+/// loading screen): the only time the KeyHint panel is of any use.
+static IN_WORLD: AtomicBool = AtomicBool::new(false);
+
+/// Publishes what the player is doing, for the KeyHint panel.
+pub fn publish_controls(controls: Controls) {
+    CONTROLS.store(controls as u8, Relaxed);
+}
+
+/// Publishes whether the title has a player in its world yet: the panel
+/// waits for it (`victory_hle::keyhint`).
+pub fn publish_in_world(in_world: bool) {
+    IN_WORLD.store(in_world, Relaxed);
+}
+
+/// Whether the title has a player in its world yet.
+#[inline]
+pub(crate) fn in_world() -> bool {
+    IN_WORLD.load(Relaxed)
+}
+
+/// Publishes what the stand-in pad reads right now — the buttons, the two
+/// triggers and the two sticks the keyboard and the mouse stand in for — so
+/// the KeyHint panel can light the key that is pressed
+/// (`victory_hle::modules::gameinput`, once a poll while
+/// `VICTORY_KBM_GTA=1`).
+pub fn publish_pad(buttons: u32, left_trigger: f32, right_trigger: f32, left_x: f32, left_y: f32, right_x: f32, right_y: f32) {
+    // A reading already there is replaced whole: one writer (the poll
+    // thread), the painter only reads.
+    let next = Pad { buttons, left_trigger, right_trigger, left_x, left_y, right_x, right_y };
+    let bits = next.buttons as u64
+        | (quantise(next.left_x) as u64) << 32
+        | (quantise(next.left_y) as u64) << 34
+        | (quantise(next.right_x) as u64) << 36
+        | (quantise(next.right_y) as u64) << 38
+        | (u64::from(next.left_trigger > 0.5)) << 40
+        | (u64::from(next.right_trigger > 0.5)) << 41;
+    static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let nonce = NONCE.fetch_add(1, Relaxed);
+    PAD_BITS.store(bits, Relaxed);
+    PAD.store(nonce, std::sync::atomic::Ordering::Release);
+}
+
+/// What the stand-in pad read at the last publish.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Pad {
+    pub(crate) buttons: u32,
+    pub(crate) left_trigger: f32,
+    pub(crate) right_trigger: f32,
+    pub(crate) left_x: f32,
+    pub(crate) left_y: f32,
+    pub(crate) right_x: f32,
+    pub(crate) right_y: f32,
+}
+
+static PAD_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The stand-in pad as last published, if anything was.
+pub(crate) fn pad() -> Option<Pad> {
+    let nonce = PAD.load(std::sync::atomic::Ordering::Acquire);
+    if nonce == 0 {
+        return None;
+    }
+    let bits = PAD_BITS.load(Relaxed);
+    let axis = |shift: u32| ((bits >> shift) & 0x3) as u32;
+    let tick = |v: u32| match v {
+        0 => 0.0,
+        1 => 1.0,
+        2 => -1.0,
+        _ => 0.0,
+    };
+    let pull = |shift: u32| f32::from((bits >> shift) & 0x1 == 1);
+    Some(Pad {
+        buttons: bits as u32,
+        left_trigger: pull(40),
+        right_trigger: pull(41),
+        left_x: tick(axis(32)),
+        left_y: tick(axis(34)),
+        right_x: tick(axis(36)),
+        right_y: tick(axis(38)),
+    })
+}
+
+/// An axis as one of four states: at rest, up, down, both.
+fn quantise(v: f32) -> u32 {
+    match (v > 0.35, v < -0.35) {
+        (true, true) => 3,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => 0,
+    }
+}
+
+/// What the player is doing as last published (`Foot` until the title says
+/// otherwise).
+#[inline]
+pub(crate) fn controls() -> Controls {
+    match CONTROLS.load(Relaxed) {
+        1 => Controls::Car,
+        2 => Controls::Bike,
+        3 => Controls::Boat,
+        4 => Controls::Air,
+        _ => Controls::Foot,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

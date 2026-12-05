@@ -25,6 +25,10 @@ pub use title_pump::asked as title_pump_asked;
 mod title_settings;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod title_cheats;
+/// What the player is doing (foot, car, bike, boat, air), for the KeyHint
+/// panel (`victory_gpu::overlay::keyhint`).
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod keyhint;
 pub mod bench;
 pub mod profiles;
 /// What the title's settings update calls first when the overlay's menu may
