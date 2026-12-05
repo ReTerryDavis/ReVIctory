@@ -137,6 +137,20 @@ fn opposite(p: u8) -> u8 {
     }
 }
 
+fn swap_int_pred(p: u8) -> u8 {
+    match p {
+        pred::IULT => pred::IUGT,
+        pred::IULE => pred::IUGE,
+        pred::IUGT => pred::IULT,
+        pred::IUGE => pred::IULE,
+        pred::SLT => pred::SGT,
+        pred::SLE => pred::SGE,
+        pred::SGT => pred::SLT,
+        pred::SGE => pred::SLE,
+        other => other,
+    }
+}
+
 /// What holds in the block being walked: values that are a known bit there,
 /// and comparisons (by their operands) with a known outcome.
 #[derive(Default)]
@@ -442,6 +456,27 @@ impl Module {
             Const::Int(_) if cast => {
                 let (bits, x) = self.int_k(v)?;
                 (bits == 32).then_some(f32::from_bits(x as u32))
+            }
+            _ => None,
+        }
+    }
+
+    /// The bits of a 16-bit half float that is a constant, given as one or as a
+    /// cast of a 16-bit integer constant.
+    pub fn half_k(&self, v: V) -> Option<u16> {
+        let (v, cast) = match v {
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, x) => (x, true),
+                _ => return None,
+            },
+            _ => (v, false),
+        };
+        let V::Const(i) = v else { return None };
+        match &self.consts[i as usize].1 {
+            Const::Half(bits) if !cast => Some(*bits),
+            Const::Int(_) if cast => {
+                let (bits, x) = self.int_k(v)?;
+                (bits == 16).then_some(x as u16)
             }
             _ => None,
         }
@@ -1341,6 +1376,40 @@ impl Module {
         }
     }
 
+    /// Reinterprets `v` as `dst_ty` without a new `Bitcast` when it already
+    /// has `dst_ty`, is a `Bitcast` from `dst_ty`, or is a scalar constant.
+    fn try_bitcast_value(&mut self, v: V, dst_ty: Ty) -> Option<V> {
+        let from = self.type_of(v);
+        if from == dst_ty {
+            return Some(v);
+        }
+        if let V::Inst(j) = v
+            && let Op::Cast(Cast::Bitcast, inner) = self.insts[j as usize].op
+            && self.type_of(inner) == dst_ty
+        {
+            return Some(inner);
+        }
+        let V::Const(c) = v else { return None };
+        let to_float = matches!(self.types[dst_ty.0 as usize], TypeDef::Float);
+        let to_half = matches!(self.types[dst_ty.0 as usize], TypeDef::Half);
+        let dst_int_bits = self.int_bits(dst_ty);
+        match self.consts[c as usize].1 {
+            Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
+                Some(self.f32(bits as u32))
+            }
+            Const::Float(bits) if dst_int_bits == Some(32) => {
+                Some(self.int_const(dst_ty, i64::from(bits as i32)))
+            }
+            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                Some(self.f16(bits as u16))
+            }
+            Const::Half(bits) if dst_int_bits == Some(16) => {
+                Some(self.int_const(dst_ty, i64::from(bits as i16)))
+            }
+            _ => None,
+        }
+    }
+
     /// The constant `x` of the integer type `ty`, kept sign-extended as
     /// [`Module::i32`] and [`Module::bool`] keep theirs.
     fn k(&mut self, ty: Ty, bits: u32, x: u64) -> V {
@@ -1509,6 +1578,27 @@ impl Module {
                 {
                     return Some(x);
                 }
+                let cmp_const = if let Some((_, k)) = self.int_k(b) {
+                    Some((a, k, p))
+                } else if let Some((_, k)) = self.int_k(a) {
+                    Some((b, k, swap_int_pred(p)))
+                } else {
+                    None
+                };
+                if let Some((x, 0x7F80_0000, np)) = cmp_const
+                    && matches!(np, pred::IUGT | pred::IULE)
+                    && self.int_bits(self.type_of(x)) == Some(32)
+                    && let V::Inst(ai) = x
+                    && let Op::Bin(Bin::And, u, v) = self.insts[ai as usize].op
+                    && let Some(src) = match (self.int_k(u), self.int_k(v)) {
+                        (None, Some((_, 0x7FFF_FFFF))) => Some(u),
+                        (Some((_, 0x7FFF_FFFF)), None) => Some(v),
+                        _ => None,
+                    }
+                    && self.bounded_late(src)
+                {
+                    return Some(self.bool(np == pred::IULE));
+                }
                 None
             }
             Op::Select(c, mut t, mut f) => {
@@ -1546,7 +1636,6 @@ impl Module {
                 None
             }
             Op::Cast(op, x) => {
-                let from = self.type_of(x);
                 let through = match x {
                     V::Inst(y) => match self.insts[y as usize].op {
                         Op::Cast(op2, z) => Some((op2, z)),
@@ -1556,46 +1645,21 @@ impl Module {
                 };
                 match op {
                     Cast::Bitcast => {
-                        if from == ty {
-                            return Some(x);
+                        if let Some(v) = self.try_bitcast_value(x, ty) {
+                            return Some(v);
                         }
-                        // There and back: the bits are the same.
-                        if let Some((Cast::Bitcast, z)) = through
-                            && self.type_of(z) == ty
-                        {
-                            return Some(z);
-                        }
-                        // `Bitcast(Select(c, Bitcast(a), Bitcast(b)))` -> `Select(c, a, b)`.
                         if let V::Inst(si) = x
                             && let Op::Select(c, ta, fb) = self.insts[si as usize].op
-                            && let (V::Inst(ai), V::Inst(bi)) = (ta, fb)
-                            && let (Op::Cast(Cast::Bitcast, a0), Op::Cast(Cast::Bitcast, b0)) =
-                                (self.insts[ai as usize].op.clone(), self.insts[bi as usize].op.clone())
-                            && self.type_of(a0) == ty
-                            && self.type_of(b0) == ty
+                            && let (Some(a0), Some(b0)) =
+                                (self.try_bitcast_value(ta, ty), self.try_bitcast_value(fb, ty))
                         {
+                            if a0 == b0 {
+                                return Some(a0);
+                            }
                             self.insts[i as usize].op = Op::Select(c, a0, b0);
                             *changed = true;
-                            return None;
                         }
-                        let V::Const(c) = x else { return None };
-                        let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
-                        let to_half = matches!(self.types[ty.0 as usize], TypeDef::Half);
-                        match self.consts[c as usize].1 {
-                            Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
-                                Some(self.f32(bits as u32))
-                            }
-                            Const::Float(bits) if self.int_bits(ty) == Some(32) => {
-                                Some(self.int_const(ty, i64::from(bits as i32)))
-                            }
-                            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
-                                Some(self.f16(bits as u16))
-                            }
-                            Const::Half(bits) if self.int_bits(ty) == Some(16) => {
-                                Some(self.int_const(ty, i64::from(bits as i16)))
-                            }
-                            _ => None,
-                        }
+                        None
                     }
                     Cast::ZExt | Cast::SExt | Cast::Trunc => {
                         let to = self.int_bits(ty)?;

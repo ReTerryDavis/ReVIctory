@@ -696,3 +696,151 @@ fn small_floats_widen_as_halves() {
     // A 16-bit float is a half already, sign included.
     assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
 }
+
+#[test]
+fn f16_bits_to_f32_decodes_special_and_subnormal_values() {
+    let d = super::Lower::f16_bits_to_f32;
+    assert_eq!(d(0x0000), 0.0);
+    assert!(!d(0x0000).is_sign_negative());
+    let neg_zero = d(0x8000);
+    assert_eq!(neg_zero, 0.0);
+    assert!(neg_zero.is_sign_negative());
+    assert_eq!(d(0x0001), 2f32.powi(-24));
+    assert_eq!(d(0x03FF), 1023.0 * 2f32.powi(-24));
+    assert_eq!(d(0x0400), 2f32.powi(-14));
+    assert_eq!(d(0x3C00), 1.0);
+    assert_eq!(d(0xBC00), -1.0);
+    assert_eq!(d(0x7BFF), 65504.0);
+    assert_eq!(d(0x7C00), f32::INFINITY);
+    assert_eq!(d(0xFC00), f32::NEG_INFINITY);
+    assert!(d(0x7E00).is_nan());
+}
+
+#[test]
+fn native_fp16_med3_lowers_and_validates() {
+    use super::super::validator::Validator;
+    struct ResetCell<T: Copy + 'static>(
+        &'static std::thread::LocalKey<std::cell::Cell<T>>,
+        T,
+    );
+    impl<T: Copy + 'static> Drop for ResetCell<T> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let _fp16_guard = ResetCell(
+        &super::TEST_NATIVE_FP16,
+        super::TEST_NATIVE_FP16.replace(Some(true)),
+    );
+    // Case A: general `v_med3_f16 v0, v1, v2, v3` (VOP3 opcode 0x357)
+    let mut words = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xFA00_0000,
+    ];
+    words.extend((0..3u32).map(|i| 0x7E00_0200 | (i + 1) << 17 | i));
+    words.extend_from_slice(&[
+        0xD400_0000 | (0x357 << 16),
+        257 | (258 << 9) | (259 << 18),
+        0xE070_0000, // buffer_store_dword v0, off, s[8:11], 0
+        0x8002_0000,
+        S_ENDPGM,
+    ]);
+    let constants = RootParam {
+        sgprs: 4,
+        ..root(RootType::Constants, 0, 0)
+    };
+    let buffer = UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    for rdna in [Some(0), Some(super::super::rdna::MED3)] {
+        let _rdna_guard = ResetCell(&super::TEST_RDNA, super::TEST_RDNA.replace(rdna));
+        let mut s = lower_with(
+            &words,
+            vec![constants, root(RootType::Table, 4, 1)],
+            vec![buffer],
+        )
+        .expect("native fp16 v_med3_f16 lowers");
+        if let Some(mut v) = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok())
+        {
+            v.validate(&mut s.dxil).expect("native fp16 v_med3_f16 DXIL validates");
+        }
+    }
+
+    // Case B: two-constant clamp `v_med3_f16 v0, v1, 0.5, 1.0` uses min/max fast path under `rdna::MED3`.
+    let clamp_words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xFA00_0000,
+        0x7E02_0200, // v_mov_b32 v1, v0
+        0xD400_0000 | (0x357 << 16),
+        257 | (240 << 9) | (242 << 18), // v_med3_f16 v0, v1, 0.5, 1.0
+        0xE070_0000,                    // buffer_store_dword v0, off, s[8:11], 0
+        0x8002_0000,
+        S_ENDPGM,
+    ];
+    let mut sizes = [0usize; 2];
+    for (idx, rdna) in [Some(0), Some(super::super::rdna::MED3)].into_iter().enumerate() {
+        let _rdna_guard = ResetCell(&super::TEST_RDNA, super::TEST_RDNA.replace(rdna));
+        let mut s = lower_with(
+            &clamp_words,
+            vec![constants, root(RootType::Table, 4, 1)],
+            vec![buffer],
+        )
+        .expect("native fp16 v_med3_f16 constant clamp lowers");
+        if let Some(mut v) = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok())
+        {
+            v.validate(&mut s.dxil)
+                .expect("native fp16 v_med3_f16 constant clamp DXIL validates");
+        }
+        sizes[idx] = s.dxil.len();
+    }
+    assert!(
+        sizes[1] < sizes[0],
+        "rdna::MED3 constant-clamp fast path ({} B) should be smaller than generic expansion ({} B)",
+        sizes[1],
+        sizes[0],
+    );
+}
+
+#[test]
+fn image_gather4_l_o_lowers_and_validates() {
+    use super::super::validator::Validator;
+    // Load 2D texture s[8:15] from table s0, sampler s[16:19] from table s1,
+    // UAV s[20:23] from table s0+0x40; run image_gather4_l_o v[4:7], v[0:3],
+    // s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D; store v4 to UAV.
+    let gather_w0 = (0x3C << 26) | ((0x054 & 0x7F) << 18) | (1 << 8) | (1 << 3);
+    let gather_w1 = (4 << 8) | ((8 >> 2) << 16) | ((16 >> 2) << 21);
+    let words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE86_0301, // s_mov_b32 s6, s1
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF40C_0202,
+        0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], null
+        0xF408_0403,
+        0xFA00_0000, // s_load_dwordx4 s[16:19], s[6:7], null
+        0xF408_0502,
+        0xFA00_0040, // s_load_dwordx4 s[20:23], s[4:5], 0x40
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7E06_0280, // v_mov_b32 v3, 0
+        gather_w0,
+        gather_w1,
+        0xE070_0000, // buffer_store_dword v4, off, s[20:23], 0
+        0x8005_0400,
+        S_ENDPGM,
+    ];
+    let (layout, used) = texture_and_uav_tables();
+    let mut s = lower_with(&words, layout, used).expect("image_gather4_l_o lowers");
+    if let Some(mut v) = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok()) {
+        v.validate(&mut s.dxil).expect("image_gather4_l_o DXIL validates");
+    }
+}
