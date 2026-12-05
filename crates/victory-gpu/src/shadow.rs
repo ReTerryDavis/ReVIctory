@@ -140,6 +140,9 @@ pub(crate) struct Shadow {
     /// eligible to return to [`crate::host::give_shared_buffer`] on drop; `0`
     /// otherwise.
     shared_cap: u64,
+    /// Whether `buffer` (or `card.staging`) came from `EXACT_SPARE` (`take_exact_buffer`)
+    /// rather than `host::SHARED_RESIDENT_SPARE`, so [`Drop`] returns it to the matching pool.
+    from_exact: bool,
     /// Cached `crate::watch::write_combined` check for [`wc_no_back`]:
     /// `0` = unknown, `1` = no, `2` = yes.
     wc: std::sync::atomic::AtomicU8,
@@ -800,11 +803,11 @@ fn give_mapped_card_buffer(buffer: ID3D12Resource, data: *mut u8, size: u64) {
     }
 }
 
-/// Dedicated resident buffer spare pool (`<= 4 MiB`) used under
-/// `VICTORY_NVIDIA` for [`exact`] view copies so bursts of retired 4 MiB
-/// windows in `host::SHARED_RESIDENT_SPARE` cannot starve exact-view
-/// allocations and trigger thousands of `CreateCommittedResource`/`MakeResident`
-/// stalls per frame.
+/// Dedicated resident buffer spare pool (`<= 4 MiB`) used for non-big
+/// [`exact`] views and regular buffers so bursts of retired 4 MiB windows in
+/// `host::SHARED_RESIDENT_SPARE` cannot starve exact-view allocations and
+/// trigger thousands of `CreateCommittedResource`/`MakeResident` stalls per
+/// frame.
 static EXACT_SPARE: Mutex<MappedSpare> = Mutex::new(MappedSpare { kept: Vec::new(), bytes: 0 });
 const EXACT_SPARE_MAX_ONE: u64 = 4 << 20;
 const EXACT_SPARE_MOST: u64 = 384 << 20;
@@ -815,9 +818,7 @@ fn exact_spare_most(limited: bool) -> u64 {
 }
 
 fn take_exact_buffer(host: &crate::host::Host, alloc: u64, zero: bool) -> Option<(ID3D12Resource, *mut u8)> {
-    if !victory_shader::emit::nvidia_mode() {
-        return crate::host::take_shared_buffer(host, alloc, zero);
-    }
+    let alloc = crate::host::shared_bucket_for(alloc);
     if alloc <= EXACT_SPARE_MAX_ONE {
         let popped = {
             let mut spare = EXACT_SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -841,6 +842,7 @@ fn take_exact_buffer(host: &crate::host::Host, alloc: u64, zero: bool) -> Option
 }
 
 fn give_exact_buffer(buffer: ID3D12Resource, data: *mut u8, alloc: u64) {
+    let alloc = crate::host::shared_bucket_for(alloc);
     if alloc == 0
         || alloc > EXACT_SPARE_MAX_ONE
         || crate::residency::pressured()
@@ -914,8 +916,8 @@ pub(crate) fn trim_card_uav_pool() {
     drop(dropped);
 }
 
-/// Drops idle ReBAR, NVIDIA exact-view, and card UAV spare buffers under
-/// memory/commit pressure (`crate::residency::pressured` / `crate::commit::valve`).
+/// Drops idle ReBAR and exact-view spare buffers under memory/commit pressure
+/// (`crate::residency::pressured` / `crate::commit::valve`).
 pub(crate) fn trim_mapped_card_pool() {
     let dropped = {
         let mut spare = MAPPED_CARD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -3545,7 +3547,11 @@ impl Drop for Shadow {
                 && self.gpu != 0
                 && crate::host::references(&card.staging) == 1
             {
-                crate::host::give_shared_buffer(card.staging.clone(), self.data, self.shared_cap);
+                if self.from_exact {
+                    give_exact_buffer(card.staging.clone(), self.data, self.shared_cap);
+                } else {
+                    crate::host::give_shared_buffer(card.staging.clone(), self.data, self.shared_cap);
+                }
             }
             if card.reusable_vram
                 && card.offset == 0
@@ -3560,10 +3566,7 @@ impl Drop for Shadow {
         {
             if self.mapped {
                 give_mapped_card_buffer(self.buffer.clone(), self.data, self.shared_cap);
-            } else if victory_shader::emit::nvidia_mode()
-                && !self.window
-                && self.shared_cap <= EXACT_SPARE_MAX_ONE
-            {
+            } else if self.from_exact {
                 give_exact_buffer(self.buffer.clone(), self.data, self.shared_cap);
             } else {
                 crate::host::give_shared_buffer(self.buffer.clone(), self.data, self.shared_cap);
@@ -4697,6 +4700,7 @@ impl Shadow {
             recomp_dedicated_cache: AtomicU64::new(0),
             early_state: std::sync::atomic::AtomicI32::new(0),
             shared_cap: 0,
+            from_exact: false,
             wc: std::sync::atomic::AtomicU8::new(0),
         }
     }
@@ -7862,7 +7866,12 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         Arc::new(Shadow::placed(placed, key.0, buf_len, false, crate::inplace::tells()))
     } else {
         let _made = crate::list::thin::timed(crate::list::thin::Cost::Buffer);
-        let (buffer, data) = crate::host::take_shared_buffer(host()?, size, true)?;
+        let exact = !big && size <= EXACT_SPARE_MAX_ONE;
+        let (buffer, data) = if exact {
+            take_exact_buffer(host()?, size, true)?
+        } else {
+            crate::host::take_shared_buffer(host()?, size, true)?
+        };
         crate::host::name(&buffer, || format!("title buffer {:#x}+{buf_len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
@@ -7906,6 +7915,7 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, buf_len);
         shadow.shared_cap = size;
+        shadow.from_exact = exact;
         shadow.card = card;
         Arc::new(shadow)
     };
@@ -8743,6 +8753,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut made = Shadow::new(buffer, data, gpu, address, len);
     made.shared_cap = alloc;
+    made.from_exact = alloc <= EXACT_SPARE_MAX_ONE;
     let made = Arc::new(made);
     let winner = {
         let mut shard = EXACT[shard_idx].write().unwrap_or_else(|e| e.into_inner());
