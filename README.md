@@ -375,6 +375,10 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
   trigger via `F1 → Tools` (or `New-Item D:\victory-captures\go`), then trace any pixel
   offline with `victory replay <folder> --pixel x,y`.
 - **Single-frame recordings:** Press `F11` to start/stop (`%LOCALAPPDATA%\revictory\captures`).
+- **F10 issue capture:** Launch with `-More @{ VICTORY_MARK_FRAME_DIR = 'D:\issue-frames' }`
+  (a folder outside the repository), then press `F10` while an issue is visible: the log
+  timestamps it, and the next presented frame is saved there before the HUD is drawn as
+  `marked-frame-<n>.png`.
 - **Stack profiles:** `-More @{ VICTORY_PROFILE = '<from s>,<to s>,<ms>,<file>' }` (keep
   the matching `victory.pdb`).
 
