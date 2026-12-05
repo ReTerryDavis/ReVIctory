@@ -1375,6 +1375,14 @@ fn create() -> windows::core::Result<Host> {
         }
         let detected_nvidia = victory_shader::emit::host::is_nvidia(&device);
         victory_shader::emit::set_host_nvidia(detected_nvidia);
+        // The console's float forms as the card's own (`VICTORY_HOST_FLOAT`):
+        // off unless asked, and only on an NVIDIA host.
+        if detected_nvidia && victory_shader::emit::host_float() != 0 {
+            tracing::info!(
+                bits = victory_shader::emit::host_float(),
+                "the console's float forms written as the card's own (VICTORY_HOST_FLOAT)"
+            );
+        }
         let fp16_ok = victory_shader::emit::host::native_fp16_supported(&device);
         victory_shader::emit::set_host_native_fp16(fp16_ok);
         let warp = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP");
