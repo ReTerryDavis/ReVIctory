@@ -1378,6 +1378,7 @@ fn create() -> windows::core::Result<Host> {
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        let amd = crate::indirect::amd(&device);
         if device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok()
@@ -1385,8 +1386,19 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
-            let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+        }
+        // AMD's driver makes a wrong address from a handle at a per-lane heap
+        // index inside a pixel program's divergent code (RDNA 2 loses the device
+        // some seconds into the world), so an index without the non-uniform
+        // mark is read as one value for the wave; `VICTORY_HEAP_FIRST_LANE=0`
+        // turns it off (see `victory_shader::emit::heap_first_lane`).
+        victory_shader::emit::set_host_amd(amd);
+        if amd {
+            tracing::info!(
+                heap_first_lane = victory_shader::emit::heap_first_lane(),
+                "host device: AMD GPU (heap indices read as one value for the wave)"
+            );
         }
         let detected_nvidia = victory_shader::emit::host::is_nvidia(&device);
         victory_shader::emit::set_host_nvidia(detected_nvidia);
