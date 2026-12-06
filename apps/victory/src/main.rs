@@ -23,6 +23,7 @@ mod translate;
 mod uma_hooks;
 #[cfg(windows)]
 mod warm;
+mod ziplogs;
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -346,6 +347,14 @@ enum Command {
     },
     /// Show the resolved configuration and check it.
     Config,
+    /// Bundle the recent logs, overlay & launcher settings, `victory.toml`
+    /// and crash logs into one `.zip` for a bug report, with the Windows user
+    /// name and user paths stripped out. No network access.
+    ZipLogs {
+        /// Folder for the zip (default: `%LOCALAPPDATA%\revictory\logs`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -462,6 +471,7 @@ fn main() -> Result<()> {
         Command::Replay(options) => replay::run(options),
         Command::RpfScan { archive, out, find, all, labels } => rpf_scan::run(&archive, &out, &find, all, labels),
         Command::Config => show_config(),
+        Command::ZipLogs { out } => ziplogs::run(out),
     }
 }
 
