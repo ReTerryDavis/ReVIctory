@@ -1,4 +1,4 @@
-//! The host GPU: one D3D12 device and direct queue (decision 0007), and a
+﻿//! The host GPU: one D3D12 device and direct queue (decision 0007), and a
 //! window to present on.
 //!
 //! shortcut: every submission is waited for, so CPU and GPU never overlap
@@ -5158,6 +5158,184 @@ fn hand_back(back: &[Declared]) {
     }
 }
 
+/// `VICTORY_SEGMENT_TIGHT`: the reaction to the card's shared (NON_LOCAL)
+/// aperture running short, strictly opt-in.
+///
+/// A card whose own memory is oversubscribed spills into the PC's memory
+/// shared with it; submissions sent ahead then hold command allocators and
+/// intermediate allocations that the title's own allocations need. Unset (or
+/// `0`) the reaction is off and nothing is sampled at all; set to a percent
+/// (1..=100) the aperture is looked at most every 100 ms, and while it is
+/// over that percent of its budget (it must fall below `pct - 10` to
+/// recover) submissions sent ahead trim the idle pools and are settled at
+/// most once per 250 ms — not on every submit, so the pipeline is not
+/// drained.
+///
+/// The state machine here has no clock, no DXGI query and no global state of
+/// its own: [`SegmentTight::sample`] takes the four numbers of
+/// `Host::video_memory` and the moment, and [`SegmentTight::react`] decides
+/// the rate limit from that moment and a submission number, so both are
+/// plain unit tests. [`state`] holds this process's state, `None` unless the
+/// variable arms it.
+mod segment_tight {
+    use std::sync::{Mutex, OnceLock};
+
+    /// How often the aperture is looked at while armed.
+    pub(super) const SAMPLE_MS: u64 = 100;
+
+    /// While tight, the flights are settled at most once in this many
+    /// milliseconds, and never twice for one submission: 250 ms, so a submit
+    /// is not drained on every one. The drain costs the pipeline; the title's
+    /// allocations are the things held up without it.
+    pub(super) const REACT_MS: u64 = 250;
+
+    /// The numbers [`super::Host::video_memory`] gives, in bytes: the card's
+    /// own budget and use, then the PC's memory shared with it. The reaction
+    /// looks at the last two.
+    pub(super) type VideoMemory = [u64; 4];
+
+    /// The `VICTORY_SEGMENT_TIGHT` percent from the variable's text: `None`
+    /// unless it is explicitly 1..=100. Unset, `0`, and anything else (a
+    /// negative, `92.0`, `101`, `abc`) leave the reaction off.
+    pub(super) fn pct(raw: Option<&str>) -> Option<u8> {
+        raw?.trim().parse::<u8>().ok().filter(|&pct| (1..=100).contains(&pct))
+    }
+
+    /// This process's state, `None` unless the variable arms it; the text is
+    /// parsed once, and then an off build does nothing else here.
+    pub(super) fn state() -> Option<&'static Mutex<SegmentTight>> {
+        static STATE: OnceLock<Option<Mutex<SegmentTight>>> = OnceLock::new();
+        STATE
+            .get_or_init(|| {
+                let raw = std::env::var("VICTORY_SEGMENT_TIGHT").ok();
+                pct(raw.as_deref()).map(|pct| Mutex::new(SegmentTight::new(pct)))
+            })
+            .as_ref()
+    }
+
+    /// The reaction's state: the percent it was armed at, whether the last
+    /// sample found the aperture tight, when it last sampled, and the last
+    /// submission it settled for with when it did.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct SegmentTight {
+        pct: u8,
+        tight: bool,
+        sampled: Option<u64>,
+        reacted: Option<(u64, u64)>,
+    }
+
+    impl SegmentTight {
+        pub(super) const fn new(pct: u8) -> Self {
+            Self { pct, tight: false, sampled: None, reacted: None }
+        }
+
+        /// The percent the variable named.
+        pub(super) const fn percent(&self) -> u8 {
+            self.pct
+        }
+
+        pub(super) const fn is_tight(&self) -> bool {
+            self.tight
+        }
+
+        /// Whether a sample is due at `now`: [`SAMPLE_MS`] after the last.
+        pub(super) fn due(&self, now: u64) -> bool {
+            self.sampled.is_none_or(|last| now >= last.saturating_add(SAMPLE_MS))
+        }
+
+        /// Takes the numbers [`super::Host::video_memory`] gave at `now` and
+        /// says whether the shared aperture is over its line, with hysteresis:
+        /// while it is tight it must fall below `pct - 10` of the budget to
+        /// recover, so one sample either way cannot flap it. `None` when no
+        /// sample is due (the last answer stands); a budget of zero, which
+        /// the adapter may not give, cannot recover it either.
+        pub(super) fn sample(&mut self, now: u64, [_, _, budget, used]: VideoMemory) -> Option<bool> {
+            if !self.due(now) {
+                return None;
+            }
+            self.sampled = Some(now);
+            if budget > 0 {
+                let line = if self.tight { self.pct.saturating_sub(10) } else { self.pct };
+                self.tight = u128::from(used) * 100 > u128::from(budget) * u128::from(line);
+            }
+            Some(self.tight)
+        }
+
+        /// Whether the tight reaction may settle the flights now, for the
+        /// submission numbered `batch`: only while tight, at most once per
+        /// [`REACT_MS`] window and never twice for the same submission. Takes
+        /// the slot when it says yes, so submissions between windows do not
+        /// pile up drains.
+        pub(super) fn react(&mut self, now: u64, batch: u64) -> bool {
+            if !self.tight {
+                return false;
+            }
+            if let Some((last_batch, last_at)) = self.reacted
+                && (batch == last_batch || now < last_at.saturating_add(REACT_MS))
+            {
+                return false;
+            }
+            self.reacted = Some((batch, now));
+            true
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{SegmentTight, pct};
+
+        /// The reaction is strictly opt-in: unset, `0`, or anything that is
+        /// not 1..=100 leaves it off; the documented 85 and 92 arm it.
+        #[test]
+        fn off_unless_set_to_a_percent() {
+            for raw in [None, Some(""), Some("0"), Some("00"), Some("101"), Some("-1"), Some("abc"), Some("92.0"), Some("92 %")] {
+                assert_eq!(pct(raw), None, "{raw:?} does not arm it");
+            }
+            for (raw, want) in [(Some("1"), 1), (Some("85"), 85), (Some("92"), 92), (Some(" 100 "), 100)] {
+                assert_eq!(pct(raw), Some(want), "{raw:?}");
+            }
+        }
+
+        /// The shared aperture is tight above 92% and recovers only below
+        /// 82% (`VICTORY_SEGMENT_TIGHT=92`), so one sample either way does
+        /// not flap it; samples are taken at most every 100 ms, and a budget
+        /// the adapter cannot give does not recover it.
+        #[test]
+        fn tightens_and_recovers_with_hysteresis() {
+            let budget = 1000;
+            let mut state = SegmentTight::new(92);
+            assert_eq!(state.sample(0, [0, 0, budget, 919]), Some(false));
+            assert_eq!(state.sample(50, [0, 0, budget, 999]), None, "not due yet");
+            assert_eq!(state.sample(100, [0, 0, budget, 921]), Some(true));
+            assert_eq!(state.sample(200, [0, 0, budget, 829]), Some(true), "above 82: still tight");
+            assert_eq!(state.sample(300, [0, 0, budget, 819]), Some(false), "below 82: recovered");
+            assert_eq!(state.sample(400, [0, 0, budget, 950]), Some(true));
+            assert_eq!(state.sample(500, [0, 0, 0, 0]), Some(true), "no budget: cannot recover");
+            assert_eq!(state.sample(600, [0, 0, budget, 919]), Some(true), "still latched down to 82");
+        }
+
+        /// The flights are settled at most once per reaction window and never
+        /// twice for one submission; it only happens while tight.
+        #[test]
+        fn the_reaction_is_rate_limited() {
+            let mut state = SegmentTight::new(92);
+            assert!(!state.react(0, 1), "not tight");
+            assert_eq!(state.sample(0, [0, 0, 1000, 921]), Some(true));
+            assert!(state.react(1_000, 7), "the first settle after the crossing");
+            assert!(!state.react(1_001, 8), "inside the window");
+            assert!(!state.react(1_249, 8), "inside the window");
+            assert!(state.react(1_250, 8), "the window has passed");
+            assert!(!state.react(2_000, 8), "never twice for one submission");
+            assert!(state.react(2_000, 9), "a newer submission after the window");
+            // Ten submissions in one window settle once, not ten times.
+            let mut state = SegmentTight::new(92);
+            assert_eq!(state.sample(0, [0, 0, 1000, 921]), Some(true));
+            let settled = (0..10).filter(|i| state.react(3_000 + i * 10, 100 + i)).count();
+            assert_eq!(settled, 1);
+        }
+    }
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -6540,7 +6718,71 @@ impl Host {
         self.send_late(lists, order, parts);
     }
 
+    /// Whether the adapter's shared (NON_LOCAL) aperture is tight, as
+    /// `VICTORY_SEGMENT_TIGHT` asks ([`segment_tight`]). A card whose own
+    /// memory is oversubscribed spills into that aperture, and submissions
+    /// sent ahead then hold command allocators and intermediate allocations
+    /// that the title's own allocations need.
+    ///
+    /// Strictly opt-in: unless the variable names a percent (1..=100) this
+    /// returns before the clock is read or the adapter is asked, so an unset
+    /// (or `0`) build samples nothing. Armed, the aperture is looked at most
+    /// every 100 ms ([`segment_tight::SAMPLE_MS`]); once tight, it stays so
+    /// until use falls below `pct - 10` of the budget ([`segment_tight`]'s
+    /// hysteresis), and a crossing either way is logged once with the shared
+    /// MB and budget. When tight, [`Host::send_late`] trims the idle lists
+    /// and preludes and settles the flights in the air, rate-limited by
+    /// [`Host::shared_tight_react`].
+    fn shared_tight(&self) -> bool {
+        let Some(state) = segment_tight::state() else {
+            return false;
+        };
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
+        if !state.due(now) {
+            return state.is_tight();
+        }
+        let Some(vram) = self.video_memory() else {
+            return state.is_tight();
+        };
+        let was = state.is_tight();
+        let Some(tight) = state.sample(now, vram) else {
+            return state.is_tight();
+        };
+        if tight != was {
+            let line = if tight { state.percent() } else { state.percent().saturating_sub(10) };
+            tracing::info!(
+                tight,
+                shared_mb = vram[3] >> 20,
+                shared_budget_mb = vram[2] >> 20,
+                threshold_pct = line,
+                "shared GPU memory (NON_LOCAL) {} {line}% of budget",
+                if tight { "exceeded; trimming idle lists and settling flights" } else { "recovered; resuming ahead flights" }
+            );
+        }
+        tight
+    }
+
+    /// Whether the shared-aperture reaction should settle the flights now:
+    /// only while [`Host::shared_tight`] is tight, at most once per
+    /// [`segment_tight::REACT_MS`] (250 ms) and never twice for one
+    /// submission ([`segment_tight::SegmentTight::react`]), so submissions
+    /// between drains still build up in the air and the pipeline is not
+    /// drained on every one. Off by default, like the rest of the reaction.
+    fn shared_tight_react(&self, batch: u64) -> bool {
+        let Some(state) = segment_tight::state() else {
+            return false;
+        };
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        state.react(now_ms(), batch)
+    }
+
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[(usize, bool)]) {
+        let tight = self.shared_tight();
+        if tight {
+            crate::list::trim_idle();
+            preludes::trim(FINISHED.load(Ordering::Acquire));
+        }
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit(&runs, parts, true)
@@ -6590,6 +6832,14 @@ impl Host {
             // Until there are fewer, not until there are none.
             relay_wait(WHY_MOST, |line| line.lists < late_most());
         } else if most {
+            self.settle(&mut submitted, WHY_MOST);
+        } else if tight && self.shared_tight_react(sent.number) {
+            // Shared memory tight (`VICTORY_SEGMENT_TIGHT`): settle what is
+            // in the air, so the title's next allocations are not held up by
+            // command allocators of flights sent ahead. `shared_tight_react`
+            // allows this at most every 250 ms and never twice for one
+            // submission, so submissions between drains still pipeline.
+            // Counted as `WHY_MOST`: what is settled is what is in the air.
             self.settle(&mut submitted, WHY_MOST);
         } else {
             LINE_MOVED.notify_one();
