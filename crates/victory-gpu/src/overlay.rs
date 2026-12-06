@@ -24,6 +24,7 @@ pub(crate) mod paint;
 pub mod picker;
 #[cfg(all(test, feature = "diagnostics"))]
 mod shots;
+pub mod taa;
 pub(crate) mod ui;
 
 use std::sync::OnceLock;
@@ -257,9 +258,20 @@ pub(crate) fn set_menu(open: bool) {
 /// (`victory_hle::modules::fidelityfx`); `None`: the title's own.
 static UPSCALER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+/// Whether [`set_upscaler`] named one at all: read where the name itself is
+/// not needed (`overlay::taa`), without the lock.
+static UPSCALER_NAMED: AtomicBool = AtomicBool::new(false);
+
 /// Names the upscaler for the Stats tab (read-only there).
 pub fn set_upscaler(line: String) {
     *UPSCALER.lock().unwrap_or_else(|e| e.into_inner()) = Some(line);
+    UPSCALER_NAMED.store(true, Relaxed);
+}
+
+/// Whether an upscaler of ours answers in place of the title's own: one was
+/// named ([`set_upscaler`]).
+pub(crate) fn upscaler_named() -> bool {
+    UPSCALER_NAMED.load(Relaxed)
 }
 
 /// The FSR version the menu chose while playing (3 or 4; 0: none chosen).
