@@ -179,6 +179,90 @@ pub fn asked_ffx_scale() -> Option<f32> {
     scale
 }
 
+/// `VICTORY_FFX_RENDER_ALIGN=<n>` (1 to 64; `1`, unset or empty: off): the
+/// sides of the scene the title draws behind FSR or DLSS made multiples of
+/// `n`. At 1706x960 (a 2560x1440 output at 2/3) and 960x540 (1920x1080 at 1/2)
+/// the title drew no clouds: its own code skipped the compute programs of its
+/// cloud pass at those sizes; at 1664x936 (quality for 2560x1440, aligned) they
+/// came back (MiniVI `4079343`, ported here). Off until that and the sharpness
+/// have been checked in-game: aligning moves the scene off the title's size.
+pub fn render_align() -> u32 {
+    static ALIGN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ALIGN.get_or_init(|| {
+        let Some(spec) = std::env::var("VICTORY_FFX_RENDER_ALIGN").ok() else {
+            return 1;
+        };
+        align_requested(Some(spec.as_str())).unwrap_or_else(|why| {
+            eprintln!("VIctory: VICTORY_FFX_RENDER_ALIGN={spec}: {why}");
+            1
+        })
+    })
+}
+
+/// What a `VICTORY_FFX_RENDER_ALIGN` value asks for: unset, empty or `1` is off
+/// (`1`), 2 to 64 is that alignment, and anything else says why it is not used.
+fn align_requested(value: Option<&str>) -> Result<u32, &'static str> {
+    let Some(value) = value else { return Ok(1) };
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(1);
+    }
+    match value.parse::<u32>() {
+        Ok(align @ 1..=64) => Ok(align),
+        _ => Err("expected 1 (off) to 64, or unset for off"),
+    }
+}
+
+/// The title's sizes at `scale`: each side of the output times the scale in
+/// single precision, truncated (as its code does: 2560 x 2/3 drew 1706).
+pub fn sizes(scale: f32, output: [u32; 2]) -> [u32; 2] {
+    output.map(|side| (side as f32 * scale) as u32)
+}
+
+/// The largest scale at most `scale`, and no less than 85 % of it, whose sizes
+/// ([`sizes`]) are both multiples of `align`; `scale` itself when it already
+/// gives such sizes, when `align` is 1, or when none is found. The height goes
+/// down a multiple of `align` at a time; for each, a width that is a multiple
+/// too is looked for among the scales giving that height.
+pub fn aligned_scale(scale: f32, output: [u32; 2], align: u32) -> f32 {
+    let [w, h] = output;
+    if align <= 1 || w == 0 || h == 0 || sizes(scale, output).iter().all(|s| s % align == 0) {
+        return scale;
+    }
+    let lowest = (h as f32 * scale * 0.85) as u32;
+    let mut height = sizes(scale, output)[1] / align * align;
+    while height >= lowest.max(align) {
+        // The scales that give this height lie in [height/h, (height+1)/h);
+        // those that give `width` in [width/w, (width+1)/w).
+        let low = f64::from(height) / f64::from(h);
+        let high = f64::from(height + 1) / f64::from(h);
+        let first = (low * f64::from(w)).floor() as u32;
+        let last = (high * f64::from(w)).ceil() as u32;
+        for width in (first.div_ceil(align) * align..last).step_by(align as usize) {
+            let from = low.max(f64::from(width) / f64::from(w));
+            let to = high.min(f64::from(width + 1) / f64::from(w));
+            if from >= to {
+                continue;
+            }
+            // The first single-precision scale from there that the title's
+            // own sums turn into exactly these sizes.
+            let mut candidate = from as f32;
+            for _ in 0..4096 {
+                let got = sizes(candidate, output);
+                if got == [width, height] && candidate <= scale {
+                    return candidate;
+                }
+                if f64::from(candidate) >= to || got[0] > width || got[1] > height {
+                    break;
+                }
+                candidate = f32::from_bits(candidate.to_bits() + 1);
+            }
+        }
+        height -= align;
+    }
+    scale
+}
+
 /// `VICTORY_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
 pub fn asked_upscaler() -> Option<u32> {
     let spec = std::env::var("VICTORY_UPSCALER").ok()?;
@@ -1154,6 +1238,55 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The switch's value: unset, empty and `1` are off; 2 to 64 is the
+    /// alignment; zero, out of range and non-numbers are refused (and warned
+    /// about once by [`render_align`]).
+    #[test]
+    fn render_align_switch_parses() {
+        assert_eq!(align_requested(None), Ok(1), "unset: off");
+        assert_eq!(align_requested(Some("")), Ok(1), "empty is unset");
+        assert_eq!(align_requested(Some("   ")), Ok(1), "blank is unset");
+        assert_eq!(align_requested(Some("1")), Ok(1), "explicit off");
+        assert_eq!(align_requested(Some("2")), Ok(2));
+        assert_eq!(align_requested(Some(" 8 ")), Ok(8));
+        assert_eq!(align_requested(Some("64")), Ok(64));
+        assert!(align_requested(Some("0")).is_err(), "out of range");
+        assert!(align_requested(Some("65")).is_err(), "out of range");
+        assert!(align_requested(Some("-8")).is_err(), "out of range");
+        assert!(align_requested(Some("eight")).is_err(), "not a number");
+        assert!(align_requested(Some("8.0")).is_err(), "not a number");
+    }
+
+    /// The scenes the title draws behind FSR/DLSS made multiples of 8: 1664x936
+    /// for the 2/3 of 2560x1440 (1706x960 before), 952x536 for the 1/2 of
+    /// 1920x1080 (960x540); sizes already aligned keep their scale; never above
+    /// it, never under 85 % of it. Anything but 8 is the switch's own.
+    #[test]
+    fn aligned_render_scales_give_aligned_scenes() {
+        let (qhd, uhd, fhd) = ([2560, 1440], [3840, 2160], [1920, 1080]);
+        let quality = 2.0f32 / 3.0;
+        let performance = 0.5f32;
+        assert_eq!(sizes(aligned_scale(quality, qhd, 8), qhd), [1664, 936]);
+        assert_eq!(sizes(aligned_scale(performance, fhd, 8), fhd), [952, 536]);
+        assert_eq!(aligned_scale(quality, uhd, 8), quality, "2560x1440 already");
+        assert_eq!(aligned_scale(performance, qhd, 8), performance, "1280x720 already");
+        assert_eq!(aligned_scale(quality, fhd, 8), quality, "1280x720 already");
+        assert_eq!(aligned_scale(quality, qhd, 1), quality, "off");
+        for scale in [1.0f32, 2.0 / 3.0, 1.0 / 1.7, 0.5, 1.0 / 3.0] {
+            for output in [qhd, uhd, fhd] {
+                for align in [2, 4, 8, 16] {
+                    let got = aligned_scale(scale, output, align);
+                    assert!(got <= scale && got >= scale * 0.85, "{output:?} {align}: {got} of {scale}");
+                    if got != scale {
+                        assert!(sizes(got, output).iter().all(|s| s % align == 0), "{output:?} {align}: {:?}", sizes(got, output));
+                    }
+                }
+            }
+        }
+        // No output: nothing to align.
+        assert_eq!(aligned_scale(quality, [0, 0], 8), quality);
+    }
 
     /// The two stores land on the title's root size, the block keeps its
     /// length, and the bytes replaced are the title's two stores to it.
