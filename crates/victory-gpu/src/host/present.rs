@@ -690,8 +690,19 @@ impl Host {
                 crate::compose::view(&over_desc)?,
             ))
         });
+        // HDR10 (`VICTORY_HDR10`): the two-plane composite targets a 10-bit
+        // PQ back buffer, but only when the title's picture is 10-bit too
+        // (one that kept presenting 8-bit stays SDR). Without HDR10 the
+        // format is the 8-bit SDR one as before.
+        let hdr10_wanted = crate::hdr::hdr_requested() && crate::hdr::display_info().is_some();
+        let hdr10_target = hdr10_wanted
+            && matches!(swap_format(desc.Format), Some(f) if f == DXGI_FORMAT_R10G10B10A2_UNORM);
         let format = if planes.is_some() {
-            DXGI_FORMAT_R8G8B8A8_UNORM
+            if hdr10_target {
+                DXGI_FORMAT_R10G10B10A2_UNORM
+            } else {
+                DXGI_FORMAT_R8G8B8A8_UNORM
+            }
         } else {
             let Some(format) = swap_format(desc.Format) else {
                 tracing::warn!(format = desc.Format.0, "cannot present this format");
@@ -699,6 +710,14 @@ impl Host {
             };
             format
         };
+        // Live exposure (`VICTORY_EXPOSURE`) needs the picture drawn through
+        // a pass that adjusts it, not copied as it is.
+        let adjust = if planes.is_none() && crate::compose::exposure_active() {
+            crate::compose::view(&desc)
+        } else {
+            None
+        };
+        let want_composer = planes.is_some() || adjust.is_some();
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
@@ -712,7 +731,7 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
-        if planes.is_some() && p.composer.is_none() {
+        if want_composer && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
@@ -784,6 +803,9 @@ impl Host {
                     if let Some(fg) = p.dlss_fg.as_mut() {
                         fg.resized((buffer_width, buffer_height), format);
                     }
+                    // Resizing makes the buffers again: an HDR10 color space
+                    // set before must be set again for the new ones.
+                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width = buffer_width,
                         height = buffer_height,
@@ -801,7 +823,7 @@ impl Host {
                 }
             }
         }
-        if planes.is_some() && p.composer.is_none() {
+        if want_composer && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
@@ -843,6 +865,9 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
+            // Whether the title itself presented two planes (the Series S
+            // profile): the frame generation's base is then the first one.
+            let two_plane = planes.is_some();
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
                 copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {
@@ -863,6 +888,8 @@ impl Host {
                         [(texture, base_fmt), (over, over_fmt)],
                         &back,
                         (width, height),
+                        (0, 0),
+                        crate::compose::Mode::Compose,
                     ) {
                         copy.close();
                         drop(back);
@@ -887,6 +914,61 @@ impl Host {
                     }
                     if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                         post.push(transition(over, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, over_state));
+                    }
+                    post.push(transition(
+                        &back,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    ));
+                    list.ResourceBarrier(&post);
+                    true
+                } else {
+                    false
+                }
+            } else if let Some(base_fmt) = adjust {
+                if let Some(composer) = p.composer.as_mut() {
+                    // Borderless: black around the picture, which is drawn at
+                    // its own size in the middle.
+                    let at = boxed.map_or((0, 0), |(_, at)| at);
+                    let mut pre = Vec::with_capacity(2);
+                    if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                        pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+                    }
+                    pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
+                    list.ResourceBarrier(&pre);
+                    if let (Some(_), Some(heap)) = (boxed, p.clear_view.as_ref()) {
+                        let view = heap.GetCPUDescriptorHandleForHeapStart();
+                        self.device.CreateRenderTargetView(&back, None, view);
+                        list.ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 1.0], None);
+                    }
+                    let compose_slot = slot.map_or(0, |i| i + 1);
+                    if let Err(err) = composer.record(
+                        self,
+                        compose_slot,
+                        list,
+                        [(texture, base_fmt), (texture, base_fmt)],
+                        &back,
+                        (width, height),
+                        at,
+                        crate::compose::Mode::Adjust,
+                    ) {
+                        copy.close();
+                        drop(back);
+                        drop(presenter);
+                        tracing::warn!(%err, "could not record the exposure pass; this frame is not presented");
+                        return None;
+                    }
+                    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !ONCE.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            frame,
+                            exposure_ev = crate::live::EXPOSURE.get(),
+                            "display output: applying the live exposure to the picture"
+                        );
+                    }
+                    let mut post = Vec::with_capacity(2);
+                    if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                        post.push(transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
                     }
                     post.push(transition(
                         &back,
@@ -1023,7 +1105,7 @@ impl Host {
                 // Two planes composed (Series S: the title's UI is on a display
                 // plane of its own): the base plane is the picture without the
                 // UI, back in `state` after the composite.
-                let base = composed.then_some((texture, state));
+                let base = (two_plane && composed).then_some((texture, state));
                 let hudless = fg.hudless(self, copy, (width, height), at, buffer_size, format, base);
                 fg.before_present(frame, (x, y, w, h), hudless, || settle_now(WHY_SYNC))
             });
@@ -1033,7 +1115,7 @@ impl Host {
                 let (x, y) = at.unwrap_or((0, 0));
                 let (w, h) = if boxed.is_some() { (width, height) } else { buffer_size };
                 // (The base plane as the HUD-less picture, as for FidelityFX above.)
-                let base = composed.then_some((texture, state));
+                let base = (two_plane && composed).then_some((texture, state));
                 let hudless = dlss_fg.hudless_buffer(self, copy, (width, height), at, buffer_size, format, base);
                 let ui_tex = if hudless.is_none() && p.panel.showing() {
                     dlss_fg.overlay_texture(&self.device, buffer_size, format)
@@ -1220,6 +1302,9 @@ impl Host {
                 })
             });
             let (framegen, dlss_fg, swap_chain) = made?;
+            // HDR10 (`VICTORY_HDR10`): the swap chain's color space, SDR left
+            // exactly as Windows made it.
+            crate::hdr::apply_swap_chain(&swap_chain, format);
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let copy = self.new_list()?;
             copy.close();

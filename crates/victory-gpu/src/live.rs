@@ -822,6 +822,39 @@ fn dof_changed() {
     crate::overlay::feed::notify_postfx(VIGNETTE.get(), on);
 }
 
+/// Live exposure offset in EV (`VICTORY_EXPOSURE` if set; else what the menu
+/// saved last; 0.0 = off). Read where the picture is presented
+/// ([`crate::compose`]), so it takes effect on the next frame, in SDR and in
+/// HDR10.
+// Ported from gamingwithhomie/larp `dfb445b` (`crates/larp-gpu/src/planes.rs`)
+// (GPL-3.0-or-later).
+pub(crate) static EXPOSURE: LiveF32 = LiveF32::new("VICTORY_EXPOSURE", exposure_at_start);
+
+/// A `VICTORY_EXPOSURE` value: a number of EV clamped to `-2.0..=2.0`, or
+/// `off` for 0.0. Anything else is not a value. Pure, for the test.
+fn parse_exposure(text: &str) -> Option<f32> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("off") {
+        return Some(0.0);
+    }
+    text.parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|ev| ev.clamp(-2.0, 2.0))
+}
+
+fn exposure_at_start() -> f32 {
+    std::env::var("VICTORY_EXPOSURE")
+        .ok()
+        .and_then(|v| parse_exposure(&v))
+        .or_else(|| crate::overlay::saved("exposure").and_then(|v| parse_exposure(&v)))
+        .unwrap_or(0.0)
+}
+
+fn exposure_changed() {
+    crate::overlay::save("exposure", &format!("{:.2}", EXPOSURE.get()));
+}
+
 /// What kind of value an entry has.
 pub(crate) enum Kind {
     Bool(&'static LiveBool),
@@ -1210,6 +1243,13 @@ pub(crate) fn entries() -> &'static [Entry] {
             kind: Kind::Bool(&DOF),
             apply: Some(dof_changed),
         },
+        Entry {
+            group: "Post-processing",
+            label: "Exposure (EV)",
+            description: "Live brightness offset of the finished picture, -2.0 to +2.0 EV (0 = off). Applied on the next frame, to SDR and to HDR10 output alike, and remembered for future runs.",
+            kind: number(&EXPOSURE, -2.0, 2.0, 2, "EV"),
+            apply: Some(exposure_changed),
+        },
     ];
     ENTRIES
 }
@@ -1253,5 +1293,18 @@ mod tests {
             assert!(e.name().starts_with("VICTORY_"), "{}", e.name());
             assert!(!e.description.is_empty());
         }
+    }
+
+    #[test]
+    fn exposure_parsing() {
+        assert_eq!(parse_exposure("0.5"), Some(0.5));
+        assert_eq!(parse_exposure("-2"), Some(-2.0));
+        assert_eq!(parse_exposure("+1.5"), Some(1.5));
+        assert_eq!(parse_exposure("-9"), Some(-2.0));
+        assert_eq!(parse_exposure("9"), Some(2.0));
+        assert_eq!(parse_exposure("off"), Some(0.0));
+        assert_eq!(parse_exposure("OFF"), Some(0.0));
+        assert_eq!(parse_exposure("nan"), None);
+        assert_eq!(parse_exposure("bright"), None);
     }
 }

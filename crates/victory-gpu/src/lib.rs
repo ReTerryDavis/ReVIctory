@@ -60,6 +60,8 @@ pub mod framegen;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
+pub mod hdr;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod indirect;
