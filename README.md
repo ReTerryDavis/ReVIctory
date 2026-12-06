@@ -332,6 +332,14 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
   mapped windows 5% below the residency sweep line so live bindless textures aren't
   evicted, repacks half-empty blocks, and uses neutral stand-ins (never stale textures or
   zeroed occlusion images) while a surface loads.
+- **Opt-in small-card policy (`VICTORY_SMALL_CARD`):** for a card with little memory,
+  `=auto` (dedicated VRAM ≤ 8 GiB) or `=1` runs it "as one": host copies of the title's
+  textures are held to a third of the budget, 1 GiB of windows of title memory may live
+  in the card's memory, texture pool blocks are 16 MiB, and the title's buffer copies
+  take their place on the card before textures (`VICTORY_CARD_BUFFERS_FIRST=0` keeps the
+  old ordering). Off unless asked for: cards above 8 GiB and runs without the switch keep
+  the policy above. Ported from VIctory-8GB; measured on the author's 8 GB card, not yet
+  A/B-measured here.
 - **Recent RAM cuts:** Reduced process working set by ~10 GiB and private commit by
   ~7.5 GiB via tighter backing pools, write-watched big-block allocation, and optional
   read-only page eviction.

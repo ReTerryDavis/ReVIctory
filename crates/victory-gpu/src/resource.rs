@@ -2371,16 +2371,26 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
 /// memory in use by this process is under the share of the budget the system
 /// gives it that [`crate::vram::room_percent`] says (`VICTORY_TEXTURE_BUDGET_MB`
-/// sets a limit on those copies' bytes instead). Past the budget the system moves the card's memory into the PC's,
-/// which ended runs 20 and 24.
+/// sets a limit on those copies' bytes instead). On a small card run as one
+/// ([`crate::vram::small_card`]) the limit is a third of the budget, the
+/// preserved runs' line. Past the budget the system moves the card's memory
+/// into the PC's, which ended runs 20 and 24.
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
-        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+        if let Ok(mb) = std::env::var("VICTORY_TEXTURE_BUDGET_MB") {
+            return mb.trim().parse::<u64>().ok().map(|mb| mb << 20);
+        }
+        let limit = crate::vram::small_card::texture_bytes(memory)?;
+        tracing::info!(
+            texture_budget_mb = limit >> 20,
+            "a small card (VICTORY_SMALL_CARD): host copies of the title's textures are held to a third of the budget \
+             (VICTORY_TEXTURE_BUDGET_MB sets another number, VICTORY_SMALL_CARD=0 turns this off)"
+        );
+        Some(limit)
     });
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)

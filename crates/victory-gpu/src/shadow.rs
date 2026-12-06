@@ -551,6 +551,43 @@ fn card_all() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
 }
 
+/// Whether a title buffer's copy takes its place on the card whatever the
+/// card's use, up to the copies' own cap ([`card_limits`]' second number): on
+/// a small card run as one ([`crate::vram::small_card`];
+/// `VICTORY_CARD_BUFFERS_FIRST=0`: only under the line, as on other cards,
+/// `=1`: on any card). A copy turned down stays in the PC's memory for as long
+/// as the title keeps the buffer, and every shader that reads it reads over
+/// the bus: the world's first frame takes the card to the line while the title
+/// is still making its buffers (RTX 4060, Series X at a 4K output,
+/// 2026-12-01: 5.7 frames a second where 320 of the first frame's copies were
+/// turned down, 9.4 to 9.8 where the copies had their place and the card stood
+/// over its budget; the copies' cap bounds this).
+fn card_buffers_first() -> bool {
+    static FIRST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FIRST.get_or_init(|| {
+        let first = buffers_first_for(
+            std::env::var("VICTORY_CARD_BUFFERS_FIRST").ok().as_deref(),
+            crate::vram::small_card::on(),
+        );
+        if first {
+            tracing::info!(
+                "card copies of title buffers are made up to their cap whatever the card's use \
+                 (VICTORY_CARD_BUFFERS_FIRST=0: only under the line)"
+            );
+        }
+        first
+    })
+}
+
+/// [`card_buffers_first`] for a setting and a card.
+fn buffers_first_for(asked: Option<&str>, small_card: bool) -> bool {
+    match asked.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => small_card,
+    }
+}
+
 /// [`card_for`] in the card's own memory.
 fn card_room_for(size: u64) -> Option<(ID3D12Resource, bool)> {
     if !cards() {
@@ -580,9 +617,12 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, bool)> {
     // them, so the card's use stays where it was and the textures' share
     // shrinks by the copies' bytes, at most `card_limits`' second number.
     // (With `card_room_kept_on` the texture queue kept this copy's room
-    // free, and the copy may go up to the queue's own line.)
+    // free, and the copy may go up to the queue's own line. On a small card
+    // run as one the copies take their place before the textures, whatever
+    // the card's use: only `card_limits`' second number bounds them.)
     let hundredths = if card_room_kept_on() { 97 } else { 80 };
-    if let Some([budget, used, ..]) = host.video_memory()
+    if !card_buffers_first()
+        && let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 100 * hundredths
     {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
@@ -620,7 +660,8 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, bool)> {
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
-/// memory (`VICTORY_CARD_WINDOWS_MB`; 0, the default, none).
+/// memory (`VICTORY_CARD_WINDOWS_MB`; 0, the default, none — on a small card
+/// run as one, 1 GiB unless the switch says another number).
 ///
 /// Windows are two thirds of the PC memory the card shares (run 104: 861
 /// windows, 3,552 MB of 5,400), and every draw that takes vertices, indices
@@ -640,7 +681,10 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, bool)> {
 fn window_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        if let Ok(mb) = std::env::var("VICTORY_CARD_WINDOWS_MB") {
+            return mb.trim().parse::<u64>().ok().unwrap_or(0) << 20;
+        }
+        crate::vram::small_card::window_bytes()
     })
 }
 
@@ -984,8 +1028,12 @@ fn window_room_for(size: u64) -> Option<(ID3D12Resource, bool)> {
     if let Some(buffer) = take_card_uav_buffer(size) {
         return Some((buffer, true));
     }
+    // A small card run as one gives its windows room up to the line new
+    // textures stop at (they are held to a third of the budget there), rather
+    // than four fifths of it, as the preserved runs did.
+    let share = if crate::vram::small_card::on() { crate::vram::room_percent() } else { 80 };
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * share
     {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
@@ -8877,6 +8925,20 @@ mod window_tests {
         assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (MIB, 1024 * MIB));
         assert_eq!(resolve_card_limits(None, Some(u64::MAX), Some(u64::MAX)), (u64::MAX, u64::MAX));
         assert_eq!(resolve_card_limits(None, None, None), (16 * MIB, 512 * MIB));
+    }
+
+    /// Buffers' copies take their place on a small card run as one, unless
+    /// told otherwise; any card may be told.
+    #[test]
+    fn buffers_come_before_textures_on_a_small_card() {
+        assert!(super::buffers_first_for(None, true) && !super::buffers_first_for(None, false));
+        assert!(!super::buffers_first_for(Some("0"), true));
+        assert!(!super::buffers_first_for(Some(" 0 "), true));
+        assert!(super::buffers_first_for(Some("1"), false));
+        assert!(super::buffers_first_for(Some(" 1 "), false));
+        // Any other value keeps the card's own answer.
+        assert!(super::buffers_first_for(Some("yes"), true));
+        assert!(!super::buffers_first_for(Some("yes"), false));
     }
 
     /// An ask that may take any window takes the longest that holds all of
