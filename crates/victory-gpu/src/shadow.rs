@@ -3626,15 +3626,22 @@ fn gpu_ro_skip_for(nvidia: bool, disabled: bool) -> bool {
     nvidia && !disabled
 }
 
+/// `VICTORY_GPU_RO_SKIP=1` forces it on (AMD included); `=0` turns it off;
+/// unset: only in NVIDIA mode.
+fn gpu_ro_skip_override() -> Option<bool> {
+    match std::env::var("VICTORY_GPU_RO_SKIP").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
 /// Whether shader UAV write declarations exclude GPU-read-only sub-ranges.
-/// Strictly gated on `VICTORY_NVIDIA` (`VICTORY_GPU_RO_SKIP=0` disables it).
 fn gpu_ro_skip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        gpu_ro_skip_for(
-            victory_shader::emit::nvidia_mode(),
-            std::env::var_os("VICTORY_GPU_RO_SKIP").is_some_and(|v| v == "0"),
-        )
+        gpu_ro_skip_override()
+            .unwrap_or_else(|| gpu_ro_skip_for(victory_shader::emit::nvidia_mode(), false))
     })
 }
 
@@ -3675,7 +3682,7 @@ pub fn title_memory_gpu_readonly(at: usize, len: usize) {
         tracing::info!(
             start = format_args!("{start:#x}"),
             len = format_args!("{len:#x}"),
-            "GPU-read-only title memory noted (VICTORY_GPU_RO_SKIP=0 disables)"
+            "GPU-read-only title memory noted (VICTORY_GPU_RO_SKIP=1 forces it on; =0 disables)"
         );
     }
 }
@@ -4853,7 +4860,7 @@ impl Shadow {
                         declared = format_args!("{address:#x}..{:#x}", address + len),
                         clipped_mb = format_args!("{:.1}", clipped as f64 / 1e6),
                         kept = kept_desc.join(", "),
-                        "shader UAV write clipped GPU-read-only prefix/sub-range (VICTORY_GPU_RO_SKIP=0 disables)"
+                        "shader UAV write clipped GPU-read-only prefix/sub-range (VICTORY_GPU_RO_SKIP=1 forces it on; =0 disables)"
                     );
                 }
             }
