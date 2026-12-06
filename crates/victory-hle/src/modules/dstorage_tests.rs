@@ -632,6 +632,52 @@ fn staging_bounds_compressed_bytes_in_flight() {
     assert!(l.start().is_some());
 }
 
+/// What a request holds between its source and its destination: its read
+/// buffer unless the source is memory, and with zlib before BCPack the
+/// inflated bytes beside it, whichever the source was.
+///
+/// Ported from gamingwithhomie/larp #276 (GPL-3.0-or-later).
+#[test]
+fn the_staging_gate_charges_the_overlapping_decode_buffers() {
+    let base = request(0, std::ptr::null_mut(), 64 << 20, std::ptr::null(), 0, 8 << 20);
+    let charged = |options: u64, intermediate_size: u32| {
+        staging_bytes(&Request { options, intermediate_size, ..base })
+    };
+    assert_eq!(charged(0, 24 << 20), 0, "a raw read has no buffer");
+    assert_eq!(charged(MEMORY_SOURCE, 24 << 20), 0, "a memory source needs none");
+    assert_eq!(charged(ZLIB, 24 << 20), 8 << 20, "one stage holds its source");
+    assert_eq!(charged(ZLIB | 2, 24 << 20), (8 << 20) + (24 << 20), "zlib and BCPack: source and inflated bytes");
+    assert_eq!(charged(MEMORY_SOURCE | ZLIB | 2, 24 << 20), 24 << 20, "the intermediate is held either way");
+    assert_eq!(charged(PAGE_DESTINATION | ZLIB | 2, 24 << 20), (8 << 20) + (24 << 20), "a page destination adds none");
+}
+
+/// The intermediate a two-stage read is charged when it starts is freed
+/// when it finishes: the next read then gets that space.
+#[test]
+fn a_two_stage_read_frees_its_intermediate_when_it_finishes() {
+    let two_stage = |source: usize, intermediate: u32| {
+        let mut r = request(ZLIB | 2, std::ptr::null_mut(), source, std::ptr::null(), 0, source);
+        r.intermediate_size = intermediate;
+        Read { request: r, note: Note::default() }
+    };
+    let mut l = lanes(100);
+    l.lanes.insert(0, Lane::new(0, 64));
+    let lane = l.lanes.get_mut(&0).unwrap();
+    for _ in 0..2 {
+        lane.unsubmitted.push(Command::Read(two_stage(40, 50)));
+    }
+    l.submit(0, false);
+    let first = l.start().unwrap();
+    assert_eq!(first.staging, 40 + 50);
+    assert!(l.start().is_none(), "90 + 90 > 100");
+    l.finish(&first, Ok(()));
+    assert_eq!(l.staged, 0, "the intermediate is released");
+    let second = l.start().unwrap();
+    assert_eq!(second.staging, 40 + 50);
+    l.finish(&second, Ok(()));
+    assert_eq!(l.staged, 0);
+}
+
 #[test]
 fn staging_bypass_stays_within_the_same_batch() {
     let mut l = lanes(100);
@@ -965,3 +1011,4 @@ fn scratch_buffers_are_kept_between_requests() {
     assert_eq!(scratch(&KEPT, 32 << 20, |b| b.len()), 32 << 20);
     assert_eq!(scratch(&KEPT, 100_000, |b| b.as_ptr() as usize), first);
 }
+

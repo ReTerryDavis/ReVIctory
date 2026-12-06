@@ -1375,14 +1375,16 @@ impl Lane {
 
 /// Staging bytes a request holds while it runs: what it buffers between
 /// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// destination, and a memory source needs no read buffer (as on the
+/// console); zlib before BCPack holds the inflated source beside the input.
+///
+/// Ported from gamingwithhomie/larp #276 (GPL-3.0-or-later).
 fn staging_bytes(request: &Request) -> u64 {
     let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
-        u64::from(request.source_size)
-    } else {
-        0
-    }
+    let file = request.options & MEMORY_SOURCE == 0;
+    let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
+    u64::from(buffered && file) * u64::from(request.source_size)
+        + u64::from(two_stages) * u64::from(request.intermediate_size)
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1425,7 +1427,8 @@ struct Request {
     source: *const c_void,
     offset: u64,
     source_size: u32,
-    /// Compressed size between two decompression stages; unused here.
+    /// Size between two decompression stages: what zlib inflates into for
+    /// BCPack.
     intermediate_size: u32,
     /// Matched by cancellation; the title leaves it 0.
     tag: u64,
