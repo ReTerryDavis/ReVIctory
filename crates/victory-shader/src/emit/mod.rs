@@ -379,7 +379,7 @@ pub fn rdna_float() -> u32 {
     })
 }
 
-/// The bits of [`rdna_float`].
+/// The bits of [`rdna_float`] (and of [`host_float`]).
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
     /// that orders -0 below +0.
@@ -393,7 +393,50 @@ pub mod rdna {
     pub const MED3: u32 = 4;
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
+    /// With [`LEGACY`]: the product is +0 exactly where a factor is 0, asked
+    /// of the factors, so a product of two numbers that are not 0 keeps the
+    /// -0 it may round to, as on the console (NVIDIA's forms,
+    /// [`super::host_float`]). Not one of [`ALL`].
+    pub const ZERO_SIGN: u32 = 16;
     pub const ALL: u32 = 15;
+}
+
+/// On an NVIDIA host ([`set_host_nvidia`]), and only when `VICTORY_HOST_FLOAT`
+/// asks: which of [`rdna`]'s forms are written there too, each kept only where
+/// it gives the console's result to the bit on the card. The legacy product
+/// then asks its factors whether one is 0 even where they are finite
+/// ([`rdna::ZERO_SIGN`]), so its zeros are the hardware's. Never
+/// [`rdna::FRACT`] (hosts whose Frc gives 1.0).
+///
+/// From Lesloo/longroad 630bdb4 (`LONGROAD_HOST_FLOAT`, off; GPL-3.0), itself
+/// from HUAXIANs/VIctory-RTX 7ef45ba4 (`DARNER_HOST_FLOAT`, on Darner). Measured
+/// there: on an RTX 4070 SUPER the title's pipelines 50.7 -> 40.3 and
+/// 44.4 -> 36.5 ms in two of four replays; on an RTX 5080, 4K DLSS Quality with
+/// ray tracing, 23.5 -> 26.2 fps, 1% low 8.7 -> 10.3, the same picture, and the
+/// bit test 0 of 2,925 cases different.
+///
+/// Off unless set (unset or `0`: the spelled-out forms, as before): it changes
+/// every translation, and its gains were measured on other cards and another
+/// build. `1`: all of [`HOST_FLOAT_ALL`]; any other number (decimal or `0x`
+/// hex): those of its bits. Part of the translation: the shader cache keys on
+/// it ([`host_settings`]).
+pub fn host_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| parse_host_float(std::env::var("VICTORY_HOST_FLOAT").ok().as_deref()))
+}
+
+/// Every form [`host_float`] may write on an NVIDIA card.
+pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
+
+/// `VICTORY_HOST_FLOAT`'s value ([`host_float`]): unset, empty or `0` =>
+/// none; `1` => all of [`HOST_FLOAT_ALL`]; otherwise those of its bits. Pure,
+/// for testing.
+fn parse_host_float(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        None | Some("") => 0,
+        Some("1") => HOST_FLOAT_ALL,
+        other => parse_set(other, 0, HOST_FLOAT_ALL),
+    }
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for

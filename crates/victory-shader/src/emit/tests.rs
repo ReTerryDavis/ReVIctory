@@ -153,6 +153,56 @@ mod tests {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
         }
     }
+
+    /// `VICTORY_HOST_FLOAT` is off unless set; `1` is all of
+    /// `HOST_FLOAT_ALL`; another number picks some of its bits; never `FRACT`.
+    #[test]
+    fn the_host_float_switch_is_off_unless_set() {
+        use super::rdna::{FRACT, LEGACY, MAX_MIN, MED3, ZERO_SIGN};
+        let parse = super::parse_host_float;
+        let all = super::HOST_FLOAT_ALL;
+        assert_eq!(all, MAX_MIN | LEGACY | MED3 | ZERO_SIGN);
+        assert_eq!(all & FRACT, 0, "never the host's Frc");
+        for off in [None, Some(""), Some("0"), Some("off"), Some("-1"), Some("0x")] {
+            assert_eq!(parse(off), 0, "{off:?}");
+        }
+        for on in [Some("1"), Some(" 1 ")] {
+            assert_eq!(parse(on), all, "{on:?}");
+        }
+        assert_eq!(parse(Some("0x1")), MAX_MIN);
+        assert_eq!(parse(Some("4")), MED3);
+        assert_eq!(parse(Some("18")), LEGACY | ZERO_SIGN);
+        assert_eq!(parse(Some("0x12")), LEGACY | ZERO_SIGN);
+        assert_eq!(parse(Some("8")), 0, "FRACT is left out");
+        assert_eq!(parse(Some("0xffffffff")), all);
+    }
+
+    /// The host's float forms are in the cache's key (`host_settings`): with
+    /// NVIDIA's forms and without them the keys differ, with none the key is
+    /// as before (0), and an RDNA host's bits are keyed as before.
+    #[test]
+    fn host_float_forms_are_in_the_key() {
+        let key = |forms: Option<u32>| {
+            super::lower::TEST_FORMS.set(forms);
+            let settings = super::host_settings();
+            super::lower::TEST_FORMS.set(None);
+            settings
+        };
+        let (off, on) = (key(Some(0)), key(Some(super::HOST_FLOAT_ALL)));
+        assert_ne!(off, on);
+        assert_eq!(off[3], 0);
+        assert_eq!(on[3], super::HOST_FLOAT_ALL << 8);
+        assert_eq!(off[..3], on[..3], "only the float forms differ");
+        let (legacy, exact) = (
+            key(Some(super::rdna::LEGACY)),
+            key(Some(super::rdna::LEGACY | super::rdna::ZERO_SIGN)),
+        );
+        assert_ne!(legacy, exact, "the exactness bit is keyed");
+        super::lower::TEST_RDNA.set(Some(super::rdna::ALL));
+        let rdna = super::host_settings();
+        super::lower::TEST_RDNA.set(None);
+        assert_eq!(rdna[3], super::rdna::ALL, "an RDNA host keys as before");
+    }
     use super::container::SigElement;
     use super::shader::Shader;
     use super::*;
