@@ -215,6 +215,7 @@ Useful `-More` overrides:
 | `VICTORY_OUTPUT = '2560x1440'` | Custom output resolution (or `'native'`; Series S caps at `1920x1080`) |
 | `VICTORY_ULTRAWIDE = '1'` | Force the Hor+ ultrawide aspect-ratio patch (auto-enabled for non-16:9 outputs) |
 | `VICTORY_THIN_SPLIT = '1'` | Opt-in parallel splitting of large command lists across translating threads (~40–50% faster thin translation) |
+| `VICTORY_PIPELINE_WORKERS = 'high'` | Host pipeline compile workers: `low`, `medium`, `high`, `max`/`full`, or 1–64 (default: two thirds of the logical processors, 2–16, capped by installed RAM) |
 | `VICTORY_BCPACK_FAST_BC7 = '1'` | Opt-in BMI2/SSE2 packed BC7 texture decoder (fast on Zen 3+ / Intel Haswell+) |
 | `VICTORY_APU_ASYNC = '0'` / `VICTORY_DSP_ASYNC = '0'` | Disable multi-threaded Opus decoding (`VICTORY_APU_THREADS`, default 4) or reverb convolution (`VICTORY_DSP_THREADS`, default 2) |
 | `VICTORY_LOW_WINDOW_MB = '0'` | Disable the `< 4 GiB` reserved placeholder stretch for the 32-bit graphics heap |

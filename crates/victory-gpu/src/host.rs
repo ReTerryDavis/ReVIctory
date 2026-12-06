@@ -195,6 +195,24 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Installed physical RAM in GiB (rounded down), from `GlobalMemoryStatusEx`;
+/// `None` if the query fails.
+///
+/// Rounded down as upstream LARP's `total_ram_gib` does (`e168b47`): a PC sold
+/// with n GiB reports a little under it (31 for 32), and whole GiB keep the
+/// thresholds in [`crate::pipeline::make`]'s RAM cap readable. The cap itself
+/// was LARP PR #528's idea (issue #520); upstream's full policy is `e168b47`'s
+/// `memory_cap`.
+pub(crate) fn total_physical_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    (ok && m.ullTotalPhys > 0).then_some(m.ullTotalPhys >> 30)
+}
+
 /// What the PC can still give us, in bytes: the smaller of its free physical
 /// memory and the commit it has left (`GlobalMemoryStatusEx`'s
 /// `ullAvailPageFile`), for the caches of our own that hold committed memory
