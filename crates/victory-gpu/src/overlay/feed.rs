@@ -37,6 +37,30 @@ pub fn publish(name: &'static str, rows: Vec<(String, String)>) {
     }
 }
 
+/// The runtime's DirectStorage requests and file reads, for the overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileReads {
+    /// Nanoseconds workers spent running requests (read and decode) since
+    /// the start.
+    pub busy_ns: u64,
+    /// Submitted requests not started yet.
+    pub queued: usize,
+    /// Bytes read from files since the start.
+    pub bytes: u64,
+}
+
+static FILE_READS: std::sync::OnceLock<fn() -> FileReads> = std::sync::OnceLock::new();
+
+/// Sets what the overlay asks for [`FileReads`], a few times a second.
+pub fn set_file_reads(f: fn() -> FileReads) {
+    let _ = FILE_READS.set(f);
+}
+
+/// The runtime's [`FileReads`] now; `None` before it has any.
+pub(crate) fn file_reads() -> Option<FileReads> {
+    FILE_READS.get().map(|f| f())
+}
+
 /// Each section's name, seconds since it was given, and rows.
 pub(crate) fn sections() -> Vec<(&'static str, f32, Vec<(String, String)>)> {
     let sections = SECTIONS.lock().unwrap_or_else(|e| e.into_inner());

@@ -380,6 +380,34 @@ fn a_read_into_memory_guarded_for_a_moment_is_tried_again() {
     assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, plain.len()) }, plain);
 }
 
+/// The overlay's count of bytes read from files grows by what a read reads.
+#[test]
+fn the_overlay_counts_bytes_read_from_files() {
+    let plain = pattern(3 * 4096);
+    let mut out = vec![0u8; plain.len()];
+    let (_dir, file) = file_with(&plain);
+    let before = file_reads().bytes;
+    let r = request(0, out.as_mut_ptr().cast(), plain.len(), file, 0, plain.len());
+    assert_eq!(execute(&r), Ok(()));
+    assert!(file_reads().bytes >= before + plain.len() as u64);
+}
+
+/// The overlay's count of time workers spent running requests grows when a
+/// queue's request runs.
+#[test]
+fn the_overlay_counts_time_workers_run_requests() {
+    let before = file_reads().busy_ns;
+    let (queue, array) = (new_queue(0), status_array(1));
+    let source = pattern(4096);
+    let mut out = vec![0u8; source.len()];
+    enqueue(queue, &request(MEMORY_SOURCE, out.as_mut_ptr().cast(), source.len(), source.as_ptr().cast(), 0, source.len()));
+    enqueue_status(queue, array, 0);
+    void(queue, 0x30);
+    assert_eq!(wait(array, 0), S_OK);
+    void(queue, 0x40);
+    assert!(file_reads().busy_ns > before);
+}
+
 /// Every way of reading a file gives its bytes, also past its end.
 #[test]
 fn every_way_of_reading_gives_the_same_bytes() {

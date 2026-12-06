@@ -261,6 +261,16 @@ pub(crate) struct Generation {
     pub(crate) hudless: f64,
 }
 
+/// The runtime's DirectStorage requests and file reads
+/// (`crate::overlay::feed::FileReads`), with the bytes read as a rate.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct FileIo {
+    /// Requests running at the same time, on average.
+    pub(crate) active: f64,
+    pub(crate) queued: usize,
+    pub(crate) mb_per_s: f64,
+}
+
 /// What the overlay shows, taken a few times a second.
 #[derive(Clone, Default)]
 pub(crate) struct Stats {
@@ -307,6 +317,7 @@ pub(crate) struct Stats {
     pub(crate) commit_used: u64,
     pub(crate) commit_total: u64,
     pub(crate) translators: Option<Translators>,
+    pub(crate) file_io: Option<FileIo>,
     /// Slots, due, waiting for memory, partly uploaded, oldest due (frames);
     /// uploads and bytes since the start.
     pub(crate) texture_queue: [u64; 5],
@@ -5581,6 +5592,9 @@ fn dev_tab(
                     kv(ui, "Shader cache", format!("{} hits · {} misses", stats.shader_cache.0, stats.shader_cache.1), DIM);
                     let q = stats.texture_queue;
                     kv(ui, "Tex queue", format!("{} due · {} wait · {} partial", q[1], q[2], q[3]), if q[2] > 0 { AMBER } else { DIM });
+                    if let Some(io) = stats.file_io {
+                        kv(ui, "I/O", format!("{:.1} active · {} queued · {:.0} MB/s", io.active, io.queued, io.mb_per_s), DIM);
+                    }
                     if !stats.cores_pct.is_empty() {
                         ui.add_space(2.0);
                         kv(ui, "CPU load", format!("{:.0}%", stats.cpu_pct), share_color(f64::from(stats.cpu_pct), 80.0, 95.0));
@@ -6629,6 +6643,7 @@ pub(crate) mod tests {
             commit_used: 52 << 30,
             commit_total: 80 << 30,
             translators: Some(Translators { calls: 61_000.0, ms: 14.2, lists: 23.0, abandoned: 0.1, late_lists: 0.4, late_ms: 1.3, latest_ms: 2.8 }),
+            file_io: Some(FileIo { active: 11.6, queued: 40, mb_per_s: 850.0 }),
             texture_queue: [4096, 12, 0, 3, 2],
             texture_uploads: (182_000, 31 << 30),
             pipelines_making: 2,
