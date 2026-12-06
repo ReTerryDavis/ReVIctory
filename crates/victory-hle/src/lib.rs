@@ -34,7 +34,9 @@ pub use title_settings::update_hook as title_settings_update_hook;
 
 /// Installs the live Vignette and Depth of Field PostFX hooks on the title
 /// image and wires them to the overlay's live switches (`VICTORY_VIGNETTE`,
-/// `VICTORY_DOF`, persisted in `overlay.txt`).
+/// `VICTORY_DOF`, persisted in `overlay.txt`), and leaves the title's aim and
+/// speed vignette out when `VICTORY_AIM_VIGNETTE=0` asks (no live switch: the
+/// code is patched once, before it runs).
 ///
 /// # Safety
 /// The image stays mapped and no thread runs its code yet.
@@ -46,6 +48,8 @@ pub unsafe fn install_postfx(base: usize, size: usize) {
     });
     // SAFETY: forwarded from caller.
     unsafe { victory_loader::postfx::apply_asked(base, size, vignette, dof) };
+    // SAFETY: forwarded from caller.
+    unsafe { victory_loader::postfx::apply_aim_vignette_asked(base, size) };
 }
 
 /// What the title's task-queue function calls first
