@@ -105,7 +105,19 @@ impl Pending {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
                 let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
-                super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+                let ms = began.elapsed().as_millis() as u64;
+                super::library::note_time(&self.key, ms);
+                if slow_log_ms().is_some_and(|limit| ms >= limit) {
+                    // Timestamped like the presenter's fps lines, so a hitch
+                    // in play can be matched with the pipeline behind it.
+                    tracing::info!(
+                        key = self.key,
+                        ms,
+                        screen = self.screen,
+                        shaders = ?self.shaders,
+                        "host pipeline took long to make (VICTORY_PIPELINE_SLOW_LOG_MS)"
+                    );
+                }
                 made
             };
             let backed_on_disk = super::library::take_last_backed();
@@ -186,6 +198,22 @@ fn try_release_unasked(p: &Pending, queue: &mut Queue) -> (bool, bool) {
 static RELEASED_UNASKED: AtomicU64 = AtomicU64::new(0);
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
+
+/// From how many ms making one host pipeline is logged
+/// (`VICTORY_PIPELINE_SLOW_LOG_MS`, 2000; `0` turns it off). Pipelines the
+/// driver compiles fresh take 0.2 to 50 s, and the frames that need one
+/// wait or leave its draws out meanwhile, so these lines name what was
+/// being made when play hitched.
+fn slow_log_ms() -> Option<u64> {
+    static MS: OnceLock<Option<u64>> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_PIPELINE_SLOW_LOG_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(2000);
+        (ms > 0).then_some(ms)
+    })
+}
 
 /// Pipelines not made for being on the list of those the driver's compiler
 /// crashes on.
