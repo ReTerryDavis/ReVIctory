@@ -197,6 +197,7 @@ in the `F1` menu).
 | `-DualSense` / `-DualShock` | Enable PS5 DualSense triggers, light bar & USB haptics (`-DualSense`) or DualShock 4 light bar (`-DualShock`) |
 | `-Console series-x\|series-s` | Console model reported to the title (Series S caps output at 1920×1080 and supports PC FSR/FG) |
 | `-Borderless` | Borderless fullscreen window |
+| `-Hdr` | HDR10 output when Windows HDR is on for the display (also in the launcher and the F1 menu) |
 | `-SkipIntro` | Skip only the 4K startup intro movie (keeps in-game cutscenes, TVs, and menus) |
 | `-RayTracing` | Enable the title's ray-traced lighting, reflections, and GI |
 | `-NoSoftPages` | Fallback to the legacy non-soft-page-table streaming path |

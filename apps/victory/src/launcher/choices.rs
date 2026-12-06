@@ -17,6 +17,7 @@ const SAFE: Set = &[("VICTORY_UNDER_WIDE", "0"), ("VICTORY_LAND_ECHO", "0")];
 const NOT_SAFE: Set = &[("VICTORY_THIN", "1"), ("VICTORY_JOIN_PARTS", "8"), ("VICTORY_UPLOAD_AHEAD", "1")];
 const RAY_TRACING: Set = &[("VICTORY_BVH_BUILDER", "1")];
 const BORDERLESS: Set = &[("VICTORY_BORDERLESS", "1")];
+const HDR: Set = &[("VICTORY_HDR", "1")];
 const SKIP_INTRO: Set = &[("VICTORY_SKIP_BINK", "intro")];
 const FRAMEGEN: Set = &[("VICTORY_FSR_FRAMEGEN", "1")];
 const DLSS: Set = &[("VICTORY_DLSS", "1")];
@@ -142,6 +143,8 @@ pub(super) struct Choices {
     pub ultrawide: bool,
     pub series_s: bool,
     pub borderless: bool,
+    /// HDR10 output on a display with Windows HDR on (`VICTORY_HDR=1`).
+    pub hdr: bool,
     pub ray_tracing: bool,
     pub pc_quality: bool,
     pub fast: bool,
@@ -249,6 +252,7 @@ impl Default for Choices {
             framegen: false,
             framegen_3: false,
             dlss_fg: 0,
+            hdr: false,
             cap: CAPS[0].0.into(),
             output: String::new(),
             ultrawide: false,
@@ -433,6 +437,7 @@ impl Choices {
         }
         c.fsr4 = menu.get("fsr_version").map_or(c.fsr4, |v| v == "4");
         c.framegen = menu.get("fsr_framegen").map_or(c.framegen, |v| v == "1");
+        c.hdr = menu.get("hdr").map_or(c.hdr, |v| v == "1");
         if let Some(cap) = menu.get("frame_interval_ms").filter(|v| v.parse::<f64>().is_ok()) {
             c.cap = cap.clone();
         }
@@ -484,6 +489,7 @@ impl Choices {
         let mut text = with_line(old, "fsr_profile", PROFILES[self.fsr].0);
         text = with_line(&text, "fsr_version", if self.fsr4 { "4" } else { "3" });
         text = with_line(&text, "fsr_framegen", if self.framegen { "1" } else { "0" });
+        text = with_line(&text, "hdr", if self.hdr { "1" } else { "0" });
         with_line(&text, "frame_interval_ms", &self.cap)
     }
 
@@ -554,6 +560,7 @@ impl Choices {
         // go before what is chosen here.)
         set("VICTORY_FSR_4K", if fsr_on { PROFILES[self.fsr].0 } else { "0" });
         set("VICTORY_FSR_VERSION", if self.fsr4 { "4" } else { "3" });
+        set("VICTORY_HDR", if self.hdr { HDR[0].1 } else { "0" });
         if !fsr_fg_on {
             set("VICTORY_FSR_FRAMEGEN", "0");
         }
@@ -668,7 +675,7 @@ mod tests {
     #[test]
     fn the_settings_are_those_of_the_script() {
         let mut ours: std::collections::BTreeSet<(String, String)> = [
-            BASE, SAFE, NOT_SAFE, RAY_TRACING, PC_QUALITY, BORDERLESS, SKIP_INTRO, FRAMEGEN, DLSS, NO_DLSS, DLSS_FRAMEGEN, NO_DLSS_FRAMEGEN, FAST, FAST_SOFT, GPU_OPT, GPU_OPT_NO_RT, NVIDIA, NO_NVIDIA, CBV, STREAM, SOFT, MEMORY,
+            BASE, SAFE, NOT_SAFE, RAY_TRACING, PC_QUALITY, BORDERLESS, HDR, SKIP_INTRO, FRAMEGEN, DLSS, NO_DLSS, DLSS_FRAMEGEN, NO_DLSS_FRAMEGEN, FAST, FAST_SOFT, GPU_OPT, GPU_OPT_NO_RT, NVIDIA, NO_NVIDIA, CBV, STREAM, SOFT, MEMORY,
         ]
         .iter()
         .flat_map(|set| set.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())))
@@ -690,6 +697,7 @@ mod tests {
             framegen: true,
             framegen_3: true,
             dlss_fg: 3,
+            hdr: true,
             cap: "16.667".into(),
             output: "3440x1440".into(),
             ultrawide: true,

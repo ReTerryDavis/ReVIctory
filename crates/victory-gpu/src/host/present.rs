@@ -82,6 +82,8 @@ pub(super) struct Presenter {
     /// The swap chain is NVIDIA Streamline's DLSS-G proxy swap chain
     /// (`VICTORY_DLSS_FRAMEGEN`, [`crate::dlss`]).
     pub(super) dlss_fg: Option<crate::dlss::DlssSwap>,
+    /// The colour space set on the swap chain ([`hdr::show_color_space`]).
+    pub(super) color_space: hdr::SwapColor,
 }
 
 /// Where the picture (`image`, its size) goes in a window whose client area
@@ -691,7 +693,7 @@ impl Host {
             ))
         });
         let format = if planes.is_some() {
-            DXGI_FORMAT_R8G8B8A8_UNORM
+            hdr::composed_format(desc.Format)
         } else {
             let Some(format) = swap_format(desc.Format) else {
                 tracing::warn!(format = desc.Format.0, "cannot present this format");
@@ -776,6 +778,7 @@ impl Host {
                 Ok(()) => {
                     if p.format != format {
                         p.composer = None;
+                        p.color_space = hdr::new_swap_chain();
                     }
                     (p.width, p.height, p.format) = (buffer_width, buffer_height, format);
                     if let Some(fg) = p.framegen.as_mut() {
@@ -801,6 +804,7 @@ impl Host {
                 }
             }
         }
+        hdr::show_color_space(&p.swap_chain, &mut p.color_space, format, frame);
         if planes.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
@@ -1035,15 +1039,16 @@ impl Host {
                 // (The base plane as the HUD-less picture, as for FidelityFX above.)
                 let base = composed.then_some((texture, state));
                 let hudless = dlss_fg.hudless_buffer(self, copy, (width, height), at, buffer_size, format, base);
+                let ui_format = super::hdr::frame_gen_overlay_format(format);
                 let ui_tex = if hudless.is_none() && p.panel.showing() {
-                    dlss_fg.overlay_texture(&self.device, buffer_size, format)
+                    dlss_fg.overlay_texture(&self.device, buffer_size, ui_format)
                 } else {
                     None
                 };
                 if let Some(ref ui) = ui_tex {
                     copy.keep(ui);
                     let held = crate::framegen::Swap::OVERLAY_STATE;
-                    p.panel.draw_onto(self, panel_slot, copy, ui, buffer_size, format, held, true);
+                    p.panel.draw_onto(self, panel_slot, copy, ui, buffer_size, ui_format, held, true);
                 } else {
                     p.panel.draw(self, panel_slot, copy, &back, buffer_size, format);
                 }
@@ -1055,10 +1060,11 @@ impl Host {
                     Some(fg) if generated => {
                         let panel = &mut p.panel;
                         let showing = panel.showing();
-                        fg.overlay(&self.device, buffer_size, format, showing, |ui| {
+                        let ui_format = super::hdr::frame_gen_overlay_format(format);
+                        fg.overlay(&self.device, buffer_size, ui_format, showing, |ui| {
                             copy.keep(ui);
                             let held = crate::framegen::Swap::OVERLAY_STATE;
-                            panel.draw_onto(self, panel_slot, copy, ui, buffer_size, format, held, true)
+                            panel.draw_onto(self, panel_slot, copy, ui, buffer_size, ui_format, held, true)
                         });
                     }
                     fg => {
@@ -1225,6 +1231,7 @@ impl Host {
             copy.close();
             tracing::info!(width, height, format = format.0, buffers = BUFFERS, allow_tearing, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
+            hdr::set_window(hwnd);
             Ok(Presenter {
                 swap_chain,
                 allow_tearing,
@@ -1240,6 +1247,7 @@ impl Host {
                 clear_view: None,
                 framegen,
                 dlss_fg,
+                color_space: hdr::new_swap_chain(),
             })
         }
     }

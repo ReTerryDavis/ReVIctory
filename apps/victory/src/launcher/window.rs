@@ -202,6 +202,7 @@ enum What {
     Ultrawide,
     Cap,
     Borderless,
+    Hdr,
     Console,
     // Settings -> Upscaling & Quality
     Fsr,
@@ -286,7 +287,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 57] = [
+const WIDGETS: [Widget; 58] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
     Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, engine tuning, shader cache, and diagnostics.", at: [306, 0, 124, 46] },
@@ -315,6 +316,7 @@ const WIDGETS: [Widget; 57] = [
     disp_row(What::Cap, Kind::Dropdown, "Frame cap", 222, "The game's frame rate limit. Synced live with the in-game F1 overlay."),
     disp_row(What::Borderless, Kind::Switch, "Borderless fullscreen", 280, "Fills the monitor without a window frame."),
     disp_row(What::Console, Kind::Dropdown, "Console target", 338, "The console the game believes it runs on (picks internal resolution and memory profile)."),
+    disp_row(What::Hdr, Kind::Switch, "HDR output", 396, "HDR10 output when Windows HDR is on for the display. The interface is shown at Windows' SDR content brightness for the display. Synced with the in-game F1 overlay."),
     // --- Settings -> Upscaling & Quality (Single-column AAA rows) ---
     upsc_row(What::Fsr, Kind::Dropdown, "Upscaler tier", 104, "PC upscaler in place of the game's own (NVIDIA DLSS or AMD FSR). Lower tiers reduce GPU load."),
     upsc_row(What::FsrVersion, Kind::Dropdown, "Upscaler engine", 158, "NVIDIA DLSS (RTX GPUs via Streamline), AMD FSR 4 where supported, or AMD FSR 3.1. FSR versions can also switch in game (F1)."),
@@ -747,6 +749,7 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::Framegen => &mut c.framegen,
         What::Ultrawide => &mut c.ultrawide,
         What::Borderless => &mut c.borderless,
+        What::Hdr => &mut c.hdr,
         What::RayTracing => &mut c.ray_tracing,
         What::PcQuality => &mut c.pc_quality,
         What::Fast => &mut c.fast,
@@ -1490,6 +1493,7 @@ fn short_row_desc(what: What) -> Option<&'static str> {
         What::Ultrawide => "True Hor+ camera perspective for 16:10, 21:9, and 32:9 monitors without stretch.",
         What::Cap => "Target framerate cap; synced live with the in-game F1 overlay.",
         What::Borderless => "Borderless fullscreen window matching your desktop display.",
+        What::Hdr => "HDR10 output; needs Windows HDR on for the display.",
         What::Console => "Emulated console profile (internal resolution targets and memory tier).",
         What::Fsr => "PC upscaling render tier (NVIDIA DLSS or AMD FSR) in place of the game's.",
         What::FsrVersion => "Active upscaling backend (NVIDIA DLSS via Streamline, AMD FSR 4, or FSR 3.1).",
@@ -1504,6 +1508,32 @@ fn short_row_desc(what: What) -> Option<&'static str> {
     })
 }
 
+/// Windows' HDR state of the display the game starts on, as last asked
+/// (`None`: to be asked when next needed, [`forget_display_hdr`]).
+static DISPLAY_HDR: Mutex<Option<victory_hle::DisplayHdr>> = Mutex::new(None);
+
+fn display_hdr() -> victory_hle::DisplayHdr {
+    *DISPLAY_HDR.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(victory_hle::display_hdr_now)
+}
+
+/// Has [`display_hdr`] ask Windows again the next time.
+fn forget_display_hdr() {
+    *DISPLAY_HDR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Why the HDR switch, on, will not give HDR: Windows HDR off for the
+/// display, or a display that cannot show it.
+fn hdr_warning(set: bool) -> Option<&'static str> {
+    if !set {
+        return None;
+    }
+    match display_hdr() {
+        victory_hle::DisplayHdr::Off => Some("Windows HDR is off for this display: turn it on in Windows display settings."),
+        victory_hle::DisplayHdr::Unable => Some("This display cannot show HDR."),
+        _ => None,
+    }
+}
+
 fn draw_row_switch(c: &Canvas, w: &Widget, set: bool, on: bool, hot: bool) {
     let [x, y, wide, h] = w.at;
     if hot && on {
@@ -1512,10 +1542,12 @@ fn draw_row_switch(c: &Canvas, w: &Widget, set: bool, on: bool, hot: bool) {
     c.line_argb(x, y + h, x + wide, y + h, 1.0, HAIRLINE_SOFT_ARGB);
 
     let fg = if !on { FAINT } else if hot { 0xffffff } else { INK };
-    let desc = (h >= 50).then(|| short_row_desc(w.what)).flatten();
+    let warning = if w.what == What::Hdr { hdr_warning(set) } else { None };
+    let desc = (h >= 50).then(|| warning.or_else(|| short_row_desc(w.what))).flatten();
     if let Some(sub) = desc {
+        let sub_color = if warning.is_some() { DANGER_FG } else if on { DIM } else { FAINT };
         c.text(w.label, [x + 2, y + 7, wide - 120, 20], 13, 600, fg, LINE);
-        c.text(sub, [x + 2, y + 28, wide - 120, 18], 11, 400, if on { DIM } else { FAINT }, LINE);
+        c.text(sub, [x + 2, y + 28, wide - 120, 18], 11, 400, sub_color, LINE);
     } else {
         c.text(w.label, [x + 2, y, wide - 112, h], 13, if hot && on { 600 } else { 400 }, fg, LINE);
     }
@@ -1721,7 +1753,7 @@ fn draw_settings(c: &Canvas, s: &State) {
             c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
 
             // Clean 4-column live output summary strip at bottom of Display pane.
-            let info_box = [260, 424, 856, 118];
+            let info_box = [260, 460, 856, 104];
             c.slate_panel(info_box, PANEL_BG_ARGB, HAIRLINE_ARGB);
             c.fill_rect_argb([info_box[0], info_box[1], 2, info_box[3]], 0xff00_0000 | ACCENT);
             c.text("ACTIVE OUTPUT SUMMARY", [info_box[0] + 16, info_box[1] + 12, 300, 16], 10, 700, DIM, LINE);
@@ -2574,6 +2606,9 @@ fn pressed(window: HWND, n: usize, back: bool) {
             });
             if matches!(w.what, What::Fast | What::GpuOpt) {
                 refresh_cache(window);
+            }
+            if w.what == What::Hdr {
+                forget_display_hdr();
             }
         }
         Kind::Button => {
