@@ -121,6 +121,8 @@ mod shadow;
 mod soft;
 #[cfg(windows)]
 mod tiles;
+#[cfg(windows)]
+mod trim;
 pub mod signature;
 mod switch;
 #[cfg(windows)]
