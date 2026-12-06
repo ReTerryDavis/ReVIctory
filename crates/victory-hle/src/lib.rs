@@ -14,6 +14,8 @@
 mod host;
 mod image_watch;
 #[cfg(windows)]
+mod loudness_eq;
+#[cfg(windows)]
 mod title_pump;
 #[cfg(windows)]
 mod title_stream;
