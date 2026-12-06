@@ -123,6 +123,17 @@ non-administrator window so your GPU driver keeps its shader cache in the standa
 location. Re-translate only when the shader translator version changes; re-warm after a
 new build or GPU driver update.
 
+Each play **warms before it plays**, the script-side half of the launcher's WARM FIRST: runs
+with `-Fast`/`-Cbv` keep a pipeline book (`VICTORY_PIPELINE_BOOK=1`) of what the title created
+and drew with, and if those host pipelines are not in the driver's cache for the settings you
+gave, `play.ps1` runs `victory warm --used` with them before starting the title, so the title
+does not compile them while you play (`victory warm --check` answers whether the settings are
+warm, on one machine-readable line; no book means no extra work at all). A new switch (e.g.
+`-More @{VICTORY_SHADER_OPT='447'}`), build or driver warms once and later plays skip it; with
+no book yet (no `-Fast`/`-Cbv` run before) nothing is asked. `-NoAutoWarm` plays without it,
+`-Warm`/`-WarmAll`/`-Shaders` never recurse into it, and `VICTORY_BENCH` runs leave warming to
+the benchmark.
+
 **Tip:** Close GPU/RAM-heavy apps (many browser tabs, Discord hardware acceleration,
 screen recorders) before playing, and ensure no previous `victory.exe` instance is still
 running.
@@ -203,6 +214,7 @@ in the `F1` menu).
 | `-NoFast`, `-NoStream`, `-NoGpuOpt`, `-NoPcQuality` | Disable individual optimization or quality presets |
 | `-Nvidia`, `-NoNvidia` | Force NVIDIA Wave32 compatibility overrides on/off |
 | `-Shaders`, `-Warm`, `-WarmAll` | Pre-translate shaders or warm pipelines instead of playing |
+| `-NoAutoWarm` | Play without warming the pipeline book first (see above) |
 | `-Victory <path>` | Run a specific `victory.exe` binary with the same settings (A/B comparisons) |
 | `-StreamLog` | Log every streaming request |
 | `-More @{ NAME = 'value' }` | Pass extra `VICTORY_*` overrides cleanly (inherited env vars are cleared) |
