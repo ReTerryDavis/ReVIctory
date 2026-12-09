@@ -9,7 +9,7 @@
 //! captured, since the title records lists before they run.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
@@ -291,6 +291,9 @@ impl ListState {
 
 struct QueueState {
     kind: i32,
+    /// The id the capture names it by.
+    id: u32,
+    node: u32,
 }
 
 /// Shader code, written to `shaders.bin` as it is met, once each.
@@ -344,6 +347,23 @@ pub(super) struct Recorder {
     pub(super) codes: Mutex<Codes>,
     pub(super) states: Mutex<States>,
     pub(super) queues: Mutex<Vec<(ID3D12CommandQueue, i32)>>,
+    /// The queues the frame's work goes to, by the id the capture names them
+    /// (a queue per kind and node).
+    pub(super) queues_seen: Mutex<Vec<wire::Queue>>,
+    queue_ids: AtomicU32,
+    /// The fences the queues signal and wait on, by the id the capture names
+    /// them.
+    fences: Mutex<HashMap<usize, u32>>,
+    fence_ids: AtomicU32,
+    /// Whether a frame is being captured (the edge hooks are cheap then).
+    pub(super) capturing: AtomicBool,
+    /// The frame's fence signals and waits, in the order they happened, and
+    /// how many were not taken (the capture was busy: never waited for).
+    pub(super) edges: Mutex<Vec<wire::Edge>>,
+    pub(super) edges_dropped: AtomicU32,
+    /// How many submissions (drawing or not) were recorded: the number of
+    /// events an edge happened after.
+    pub(super) events: AtomicU32,
     device: Mutex<Option<ID3D12Device>>,
     /// Lists are recorded.
     armed: AtomicBool,
@@ -360,9 +380,22 @@ pub(super) struct Recorder {
     /// Reserved resources by id: the tile regions mapped into them so far,
     /// as [`Place::Reserved`] holds them.
     pub(super) tiles: Mutex<HashMap<u32, Vec<[u32; 10]>>>,
+    /// The address each recorded buffer root view was set to, by the buffer
+    /// and the offset into it it named (the recorder's own buffers of a
+    /// replay are elsewhere): what a pass of ours has to read for a replay to
+    /// see the memory the host's shaders saw.
+    views: Mutex<HashMap<(u32, u64), u64>>,
+    /// The buffers that have died, by their address: `(va, bytes, id, name)`,
+    /// the last [`DEAD_MOST`] of them. A root view can name a buffer whose
+    /// address entry is gone by the time the frame is written (the resource
+    /// died first), and a capture note says which one that was.
+    dead: Mutex<VecDeque<(u64, u64, u32, String)>>,
     /// Submissions and presents, one at a time.
     pub(super) submits: Mutex<snap::Phase>,
 }
+
+/// How many dead buffers a recorder remembers.
+const DEAD_MOST: usize = 8192;
 
 static RECORDER: OnceLock<Recorder> = OnceLock::new();
 
@@ -406,6 +439,41 @@ fn ours() -> bool {
     OURS.with(|o| o.get() > 0)
 }
 
+thread_local! {
+    /// How deep this thread is inside a capture's lock (`Inside`).
+    static INSIDE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this thread is inside a capture's lock: a D3D12 call a hook of ours
+/// makes from there (the runtime waits on a queue when a submission is sent)
+/// must not take the lock again (it would wait for itself: the load hang).
+pub(super) fn inside() -> bool {
+    INSIDE.with(|i| i.get() > 0)
+}
+
+/// Marks this thread as inside a capture's lock until dropped (counted: hooks
+/// can nest).
+pub(super) struct Inside;
+
+impl Inside {
+    pub(super) fn new() -> Inside {
+        INSIDE.with(|i| i.set(i.get() + 1));
+        Inside
+    }
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        INSIDE.with(|i| i.set(i.get().saturating_sub(1)));
+    }
+}
+
+/// Whether a wait or signal is recorded: only while a frame is captured, and
+/// never from inside a capture's own lock (the hook would block on it).
+pub(super) fn edge_recorded(capturing: bool, inside: bool) -> bool {
+    capturing && !inside
+}
+
 impl Recorder {
     fn new(settings: Settings) -> std::io::Result<Recorder> {
         std::fs::create_dir_all(&settings.folder)?;
@@ -443,6 +511,14 @@ impl Recorder {
             }),
             states: Mutex::default(),
             queues: Mutex::default(),
+            queues_seen: Mutex::default(),
+            queue_ids: AtomicU32::new(0),
+            fences: Mutex::default(),
+            fence_ids: AtomicU32::new(0),
+            capturing: AtomicBool::new(false),
+            edges: Mutex::default(),
+            edges_dropped: AtomicU32::new(0),
+            events: AtomicU32::new(0),
             device: Mutex::default(),
             armed: AtomicBool::new(false),
             watching: AtomicBool::new(false),
@@ -450,6 +526,8 @@ impl Recorder {
             held: Mutex::default(),
             problems: Mutex::default(),
             tiles: Mutex::default(),
+            views: Mutex::default(),
+            dead: Mutex::default(),
             submits: Mutex::new(snap::Phase::default()),
         })
     }
@@ -516,13 +594,110 @@ impl Recorder {
         if address == 0 {
             return Va::Null {};
         }
-        match read(&self.addresses).range(..=address).next_back() {
-            Some((&start, &(size, res))) if address - start < size => Va::At {
-                res,
-                offset: address - start,
-            },
-            _ => Va::Unknown { address },
+        match covering(&read(&self.addresses), address) {
+            Some((res, offset)) => Va::At { res, offset },
+            None => Va::Unknown { address },
         }
+    }
+
+    /// A buffer's name, for notes; empty if it had none.
+    pub(super) fn buffer_name(&self, id: u32) -> String {
+        lock(&self.names).get(&id).cloned().unwrap_or_default()
+    }
+
+    /// A pipeline's name, for notes and for telling the clamps; `None` if it
+    /// had none.
+    pub(super) fn pipeline_name(&self, id: u32) -> Option<String> {
+        lock(&self.names).get(&id).cloned()
+    }
+
+    /// The resource kept alive for a capture, by id: live for as long as the
+    /// capture is (so a pass of ours can copy from it after the frame ran).
+    pub(super) fn held_resource(&self, id: u32) -> Option<ID3D12Resource> {
+        lock(&self.held).get(&id).cloned()
+    }
+
+    /// The buffer's size in bytes, from what the recorder knows of it.
+    pub(super) fn buffer_size(&self, id: u32) -> Option<u64> {
+        read(&self.resources).get(&id).map(|res| res.desc.width)
+    }
+
+    /// A recorded resource, if it lives.
+    pub(super) fn resource_info(&self, id: u32) -> Option<Arc<Res>> {
+        read(&self.resources).get(&id).cloned()
+    }
+
+    /// The address a root view of buffer `res` at `offset` was set to, if one
+    /// was recorded: a replay's buffer for `res` is elsewhere, so a pass of
+    /// ours reads the memory the host's shaders read at this address.
+    pub(super) fn view_address(&self, res: u32, offset: u64) -> Option<u64> {
+        lock(&self.views).get(&(res, offset)).copied()
+    }
+
+    /// The recorded buffer an address lies in: its id, the offset in it and
+    /// its bytes, with its name. This asks the map again, after the frame was
+    /// recorded: a buffer that died meanwhile is no buffer's any more.
+    pub(super) fn covering_buffer(&self, address: u64) -> Option<(u32, u64, u64, String)> {
+        let all = read(&self.addresses);
+        let (res, offset) = covering(&all, address)?;
+        let size = all.get(&(address - offset))?.0;
+        let name = self.buffer_name(res);
+        Some((res, offset, size, name))
+    }
+
+    /// The recorded buffers nearest to an address, below and above it: the
+    /// two on each side, `(start, bytes, id)` with the name of each.
+    pub(super) fn nearest_buffers(&self, address: u64) -> Vec<(u64, u64, u32, String)> {
+        let all = read(&self.addresses);
+        let mut out = Vec::new();
+        for (&start, &(size, id)) in all.range(..address).rev().take(2) {
+            out.push((start, size, id, self.buffer_name(id)));
+        }
+        for (&start, &(size, id)) in all.range(address..).take(2) {
+            out.push((start, size, id, self.buffer_name(id)));
+        }
+        out
+    }
+
+    /// The recorded heap an address lies in, if it is in one: a placed
+    /// resource's placement gives the heap's address its own (a resource's
+    /// address less its offset), including heaps opened from existing memory.
+    pub(super) fn heap_of_address(&self, address: u64) -> Option<(u32, u64, u64)> {
+        let all = read(&self.addresses);
+        let resources = read(&self.resources);
+        let heaps = lock(&self.heaps);
+        let mut seen = std::collections::HashSet::new();
+        for (&va, &(_, id)) in all.iter() {
+            let Some(res) = resources.get(&id) else {
+                continue;
+            };
+            let Place::Placed { heap, offset } = &res.place else {
+                continue;
+            };
+            let (heap, offset) = (*heap, *offset);
+            let Some(base) = va.checked_sub(offset) else {
+                continue;
+            };
+            if !seen.insert((heap, base)) {
+                continue;
+            }
+            let size = heaps.get(&heap).map_or(0, |h| h.size);
+            if size > 0 && address >= base && address - base < size {
+                return Some((heap, base, size));
+            }
+        }
+        None
+    }
+
+    /// The dead buffer an address was, the last one whose range held it:
+    /// `(va, bytes, id, name)`. A root view can name one: its address entry
+    /// left the map when the resource died.
+    pub(super) fn dead_buffer(&self, address: u64) -> Option<(u64, u64, u32, String)> {
+        let dead = lock(&self.dead);
+        dead.iter()
+            .rev()
+            .find(|&&(va, size, ..)| address >= va && address - va < size)
+            .cloned()
     }
 
     /// The id of an object, [`NONE`] for null; an unknown one is a problem.
@@ -626,6 +801,16 @@ impl Recorder {
                     );
                 }
                 self.ids.remove(ptr, id);
+                if va != 0
+                    && let Some(res) = read(&self.resources).get(&id)
+                {
+                    let (size, name) = (res.desc.width, self.buffer_name(id));
+                    let mut dead = lock(&self.dead);
+                    if dead.len() >= DEAD_MOST {
+                        dead.pop_front();
+                    }
+                    dead.push_back((va, size, id, name));
+                }
                 write(&self.resources).remove(&id);
                 if va != 0 {
                     let mut all = write(&self.addresses);
@@ -1016,13 +1201,14 @@ fn device_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)]
 fn queue_table(t: &mut [usize; hook::SLOTS]) {
     set!(t, ID3D12CommandQueue_Vtbl.ExecuteCommandLists = execute);
     set!(t, ID3D12CommandQueue_Vtbl.UpdateTileMappings = update_tiles);
+    set!(t, ID3D12CommandQueue_Vtbl.Wait = queue_wait);
+    set!(t, ID3D12CommandQueue_Vtbl.Signal = queue_signal);
     let _ = queue_rest(t);
 }
 
 fn queue_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
     not_recorded!(t, QUEUE, NAMES:
         ID3D12CommandQueue_Vtbl.CopyTileMappings,
-        ID3D12CommandQueue_Vtbl.Wait,
     );
     NAMES
 }
@@ -1276,8 +1462,11 @@ unsafe extern "system" fn create_queue(
         let hr = own!(this, ID3D12Device_Vtbl.CreateCommandQueue)(this, desc, iid, out);
         if let Some((r, p)) = made(hr, out) {
             let kind = (*desc).Type.0;
-            let state = Box::leak(Box::new(QueueState { kind }));
+            let node = (*desc).NodeMask;
+            let id = r.queue_ids.fetch_add(1, Ordering::Relaxed);
+            let state = Box::leak(Box::new(QueueState { kind, id, node }));
             hook::install(p, (&raw const *state).cast(), queue_table);
+            lock(&r.queues_seen).push(wire::Queue { id, kind, node });
             lock(&r.queues).push((ID3D12CommandQueue::clone(&borrow(p)), kind));
         }
         hr
@@ -2027,6 +2216,55 @@ unsafe extern "system" fn copy_descriptors(
     }
 }
 
+/// The queue the call is on, as the capture names it.
+pub(super) fn queue_info(this: Ptr) -> wire::Queue {
+    // SAFETY: a queue with a shim; its state is a queue's.
+    let state = unsafe { hook::state::<QueueState>(this) };
+    wire::Queue {
+        id: state.id,
+        kind: state.kind,
+        node: state.node,
+    }
+}
+
+/// The id the capture names a fence by, made the first time it is met.
+fn fence_id(r: &Recorder, fence: Ptr) -> u32 {
+    let mut all = lock(&r.fences);
+    if let Some(id) = all.get(&(fence as usize)) {
+        return *id;
+    }
+    let id = r.fence_ids.fetch_add(1, Ordering::Relaxed);
+    all.insert(fence as usize, id);
+    id
+}
+
+/// A queue's wait on a fence: recorded with the queues it orders, so a replay
+/// knows the frame waits for work it may not have (an other queue's, or the
+/// capture's own before it started).
+unsafe extern "system" fn queue_wait(this: Ptr, fence: Ptr, value: u64) -> HRESULT {
+    // SAFETY: the caller's arguments, passed on.
+    unsafe {
+        let hr = own!(this, ID3D12CommandQueue_Vtbl.Wait)(this, fence, value);
+        if let Some(r) = recorder().filter(|_| !ours() && !inside()) {
+            snap::edge(r, queue_info(this), true, fence_id(r, fence), value);
+        }
+        hr
+    }
+}
+
+/// A queue's signal of a fence: recorded so a replay can tell a wait that is
+/// satisfied from one that is not.
+unsafe extern "system" fn queue_signal(this: Ptr, fence: Ptr, value: u64) -> HRESULT {
+    // SAFETY: the caller's arguments, passed on.
+    unsafe {
+        let hr = own!(this, ID3D12CommandQueue_Vtbl.Signal)(this, fence, value);
+        if let Some(r) = recorder().filter(|_| !ours() && !inside()) {
+            snap::edge(r, queue_info(this), false, fence_id(r, fence), value);
+        }
+        hr
+    }
+}
+
 unsafe extern "system" fn execute(this: Ptr, n: u32, lists: *const Ptr) {
     // SAFETY: `n` closed lists, as D3D12 asks; the state is the queue's.
     unsafe {
@@ -2035,11 +2273,11 @@ unsafe extern "system" fn execute(this: Ptr, n: u32, lists: *const Ptr) {
             return go();
         };
         let kind = hook::state::<QueueState>(this).kind;
+        let all = std::slice::from_raw_parts(lists, n as usize);
         if kind != D3D12_COMMAND_LIST_TYPE_DIRECT.0 {
-            snap::other_queue(r, n);
+            snap::other_queue(r, queue_info(this), all);
             return go();
         }
-        let all = std::slice::from_raw_parts(lists, n as usize);
         snap::submit(r, &borrow::<ID3D12CommandQueue>(this), all, go);
     }
 }
@@ -2090,8 +2328,8 @@ unsafe extern "system" fn list_reset(this: Ptr, allocator: Ptr, pso: Ptr) -> HRE
         {
             let mut inner = lock(&state.inner);
             inner.closed = None;
-            inner.whole =
-                r.armed.load(Ordering::SeqCst) && state.kind == D3D12_COMMAND_LIST_TYPE_DIRECT.0;
+            inner.whole = r.armed.load(Ordering::SeqCst)
+                && state.kind != D3D12_COMMAND_LIST_TYPE_BUNDLE.0;
             begin(&mut inner, r, pso);
         }
         hr
@@ -2655,13 +2893,113 @@ unsafe extern "system" fn constants_graphics(
     }
 }
 
-/// A root view's address, reported if it lies in no buffer.
+/// A root view's address, reported if it lies in no buffer. A view of a
+/// recorded buffer also has its address kept, by the buffer and the offset
+/// into it it names: the replay's own buffer will be elsewhere, and a pass of
+/// the capture reads the memory the host's shaders read there.
 fn address(r: &Recorder, at: u64) -> Va {
     let va = r.va(at);
-    if matches!(va, Va::Unknown { .. }) {
-        r.problem("a GPU address in no buffer seen made");
+    match &va {
+        Va::Unknown { .. } => r.problem("a GPU address in no buffer seen made"),
+        Va::At { res, offset } => {
+            lock(&r.views).insert((*res, *offset), at);
+        }
+        Va::Null {} => {}
     }
     va
+}
+
+/// The buffer an address lies in: the nearest start below it whose range
+/// covers it. A later placement in a heap can start above a buffer that
+/// reaches past that start (the host layer reuses placed memory), so a start
+/// that does not cover the address does not mean that no buffer does.
+fn covering(all: &BTreeMap<u64, (u64, u32)>, address: u64) -> Option<(u32, u64)> {
+    // (A handful of placements can lie over one address; the cap keeps a
+    // wild address from walking the map.)
+    const MOST: usize = 64;
+    for (&start, &(size, res)) in all.range(..=address).rev().take(MOST) {
+        if address - start < size {
+            return Some((res, address - start));
+        }
+    }
+    None
+}
+
+/// The most bytes of memory taken for one address whose root views the
+/// capture knows no buffer for, when only the start of the memory can be
+/// read (a fallback: a clamp usually reads its records further in).
+pub const MEMORY_MOST: u64 = 1 << 20;
+
+/// The most bytes of memory taken for one capture, in all, over the windows
+/// a clamp's job table names.
+pub const MEMORY_ALL: u64 = 16 << 20;
+
+/// The most windows taken for one address whose memory the card reads.
+pub const MEMORY_WINDOWS: usize = 256;
+
+/// The furthest into a root view's memory a replay's buffer for it reaches:
+/// a job offset past this is left to the zeros (the replay would have to make
+/// a buffer that long).
+pub const MEMORY_SPAN: u64 = 512 << 20;
+
+/// The most addresses whose memory is taken for one capture.
+pub const MEMORY_ADDRESSES: usize = 64;
+
+/// `len` bytes at `address` of this process, read as far as the pages are
+/// there and readable: `(bytes, how many of them were read)`. A page that is
+/// not committed or not readable is zeros, not a fault: root views name the
+/// card's memory (or memory that is gone) as much as the PC's, and a capture
+/// must not fall over reading it.
+pub fn memory(address: u64, len: u64) -> (Vec<u8>, u64) {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const PAGE: usize = 4096;
+    const CHUNK: usize = 64 << 10;
+    let mut bytes = vec![0u8; len as usize];
+    let mut readable = 0u64;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let n = (bytes.len() - at).min(CHUNK);
+        let mut done = 0usize;
+        // SAFETY: the range is ours to ask for; `bytes` is of `n` there.
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                (address + at as u64) as *const _,
+                bytes[at..at + n].as_mut_ptr().cast(),
+                n,
+                &mut done,
+            )
+        };
+        if ok != 0 {
+            readable += done as u64;
+            at += n;
+            continue;
+        }
+        // One page of the chunk is not readable: ask for each page alone, so
+        // that the ones that are still come.
+        let mut page_at = at;
+        while page_at < at + n {
+            let pn = (at + n - page_at).min(PAGE);
+            let mut done = 0usize;
+            // SAFETY: as above, for the page.
+            let ok = unsafe {
+                ReadProcessMemory(
+                    GetCurrentProcess(),
+                    (address + page_at as u64) as *const _,
+                    bytes[page_at..page_at + pn].as_mut_ptr().cast(),
+                    pn,
+                    &mut done,
+                )
+            };
+            if ok != 0 || done > 0 {
+                readable += done as u64;
+            }
+            page_at += pn;
+        }
+        at += n;
+    }
+    (bytes, readable)
 }
 
 macro_rules! root_views {
@@ -2915,6 +3253,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_capture_lock_is_not_taken_from_inside_it() {
+        // The runtime waits on a queue from inside ExecuteCommandLists; with
+        // the wait hook taking the capture's lock the sending thread waited
+        // for itself (the frame-5 load hang). `Inside` marks that thread, and
+        // a wait or signal is recorded only outside it, while a frame is
+        // captured.
+        assert!(!inside());
+        assert!(edge_recorded(true, inside()), "a wait of the frame's own");
+        assert!(!edge_recorded(false, inside()), "nothing before the frame");
+        let one = Inside::new();
+        assert!(inside());
+        assert!(!edge_recorded(true, inside()));
+        assert!(!edge_recorded(false, inside()));
+        {
+            let two = Inside::new();
+            assert!(inside(), "nested hooks stay inside");
+            drop(two);
+        }
+        assert!(inside(), "the outer one still holds");
+        drop(one);
+        assert!(!inside());
+        assert!(edge_recorded(true, inside()), "a wait of the frame's own");
+        assert!(!edge_recorded(false, inside()), "nothing before the frame");
+    }
+
+    #[test]
     fn when_to_record() {
         assert_eq!(parse_at("120"), At::Seconds(120.0));
         assert_eq!(parse_at(" 1.5 "), At::Seconds(1.5));
@@ -2958,5 +3322,65 @@ mod tests {
         h.set(2, &s);
         assert_eq!(h.all(), [Slot::EMPTY, s]);
         assert_eq!(h.get(9), Slot::EMPTY);
+    }
+
+    /// A buffer's bytes are taken for the capture, the pages that are not
+    /// there are zeros, and the capture does not fall over either.
+    #[test]
+    fn memory_is_read_as_far_as_the_pages_come() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+        // Our own bytes come whole.
+        let mine = [0xABu8, 0xCD, 0xEF, 0x01];
+        let (bytes, readable) = memory(mine.as_ptr() as u64, mine.len() as u64);
+        assert_eq!((&bytes[..], readable), (&mine[..], mine.len() as u64));
+        // Nothing at address 0: zeros, none read.
+        let (bytes, readable) = memory(0, 64);
+        assert_eq!(readable, 0);
+        assert!(bytes.iter().all(|&b| b == 0));
+        // One readable page and one that is not: the first comes, the second
+        // is zeros.
+        // SAFETY: a fresh allocation of our own.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!page.is_null());
+        // SAFETY: the allocation just made.
+        unsafe { std::ptr::write_bytes(page, 0x5A, 8192) };
+        let mut old = 0;
+        // SAFETY: the second page of the allocation just made.
+        assert_ne!(
+            unsafe { VirtualProtect(page.cast::<u8>().add(4096).cast(), 4096, PAGE_NOACCESS, &mut old) },
+            0
+        );
+        let (bytes, readable) = memory(page as u64, 8192);
+        assert_eq!(readable, 4096);
+        assert!(bytes[..4096].iter().all(|&b| b == 0x5A));
+        assert!(bytes[4096..].iter().all(|&b| b == 0));
+        // SAFETY: the allocation just made.
+        unsafe { VirtualFree(page, 0, MEM_RELEASE) };
+    }
+
+    /// A placement that starts above a buffer that reaches past it does not
+    /// hide that buffer (the host layer reuses placed memory): the address
+    /// lies in the nearest start that covers it.
+    #[test]
+    fn an_address_lies_in_the_nearest_buffer_that_covers_it() {
+        let mut all = BTreeMap::new();
+        all.insert(0x1000, (0x1000, 1u32));
+        all.insert(0x1800, (0x800, 2));
+        // In both: the later placement (nearer) covers it.
+        assert_eq!(covering(&all, 0x1c00), Some((2, 0x400)));
+        // Before the later placement's start: the first buffer covers it,
+        // though its start is not the nearest.
+        assert_eq!(covering(&all, 0x1400), Some((1, 0x400)));
+        assert_eq!(covering(&all, 0x1000), Some((1, 0)), "its first byte");
+        assert_eq!(covering(&all, 0x2800), None, "past both");
+        assert_eq!(covering(&all, 0x800), None);
+        // A gap between two buffers is no buffer's.
+        let mut all = BTreeMap::new();
+        all.insert(0x1000, (0x100, 3u32));
+        all.insert(0x2000, (0x100, 3));
+        assert_eq!(covering(&all, 0x1800), None);
     }
 }

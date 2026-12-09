@@ -128,6 +128,15 @@ pub(crate) struct Replay {
     /// Each list sent on its own, and waited for.
     #[arg(long)]
     wait_lists: bool,
+    /// Each list sent on its own, waited for, and logged as it goes: the list
+    /// a card is lost in is the last one logged (also VICTORY_REPLAY_TRACE=1).
+    #[arg(long)]
+    trace: bool,
+    /// The list (its place in the frame) whose every command is logged before
+    /// the frame runs: index, kind, pipeline, arguments
+    /// (also VICTORY_REPLAY_TRACE_LIST).
+    #[arg(long, value_name = "N")]
+    trace_list: Option<u32>,
     /// Milliseconds to wait after sending each submission: the card stands
     /// idle between them, as it does while the title prepares the next.
     #[arg(long, default_value_t = 0.0)]
@@ -453,6 +462,12 @@ pub(crate) fn run(r: Replay) -> Result<()> {
             .iter()
             .map(|text| poke(text).with_context(|| format!("--poke {text}: not <resource>:<offset>:<bytes>[*<n>]")))
             .collect::<Result<_>>()?,
+        trace: r.trace || r.trace_list.is_some() || Options::default().trace,
+        trace_list: r.trace_list.or(Options::default().trace_list),
+        // `VICTORY_REPLAY_MEMORY` (`--memory` is not a flag: an experiment).
+        memory: Options::default().memory,
+        queues: Options::default().queues,
+        heap_patch: Options::default().heap_patch,
     };
     if r.load_only {
         let player = play::Player::load(&r.folder, &options)?;

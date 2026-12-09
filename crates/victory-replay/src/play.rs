@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -44,6 +45,12 @@ pub const COMPARE: &str = "victory: card compare";
 
 /// An upload buffer contents come back through.
 const STAGING: u64 = 256 << 20;
+
+/// The most the buffers standing for the memory behind root views of recorded
+/// buffers take in all (a buffer reaches as far into the memory as the furthest
+/// window a clamp reads: tens of megabytes each; the windows themselves are
+/// kilobytes).
+const MOST_ROOT_MEMORY: u64 = 1 << 30;
 
 /// Where buffers the CPU saw lie in a replay.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -131,6 +138,11 @@ pub struct Options {
     pub pace: f64,
     /// The card kept awake meanwhile (`victory_gpu::replay::support::awake`).
     pub awake: bool,
+    /// The work sent to queues other than the drawing one is replayed in
+    /// the frame's order, the queues serialized to it
+    /// (`VICTORY_REPLAY_QUEUES=0`: left out, as a capture before version 4
+    /// has none).
+    pub queues: bool,
     /// Run only these lists (by their place in the frame).
     pub only: Option<(u32, u32)>,
     /// The last command that runs (list, command); after it only barriers.
@@ -155,6 +167,59 @@ pub struct Options {
     /// see what a pass does with other inputs, as the title's own would
     /// have given ([`Poke`]).
     pub pokes: Vec<Poke>,
+    /// Each list sent on its own, waited for and logged as it goes, so a card
+    /// lost names the list it was lost in (`--trace`, `VICTORY_REPLAY_TRACE=1`).
+    pub trace: bool,
+    /// The list (by its place in the frame) whose every command is logged
+    /// before the frame runs: what it is, its pipeline, and the arguments it
+    /// is given (`--trace-list`, `VICTORY_REPLAY_TRACE_LIST`). Implies
+    /// [`Self::trace`], so a card lost names the list.
+    pub trace_list: Option<u32>,
+    /// Where the memory the capture took from behind root views comes from:
+    /// the capture's bytes ([`Memory::Captured`]), a buffer of zeros, or none
+    /// (the buffers the capture recorded, as before the memory was taken):
+    /// `VICTORY_REPLAY_MEMORY`.
+    pub memory: Memory,
+    /// One copy of each descriptor heap, patched in place with what a
+    /// submission's recorded writes change before that submission runs (the
+    /// card waited for between submissions), instead of a whole heap copy per
+    /// version of it: `VICTORY_REPLAY_HEAP_PATCH` (`0`: the versions).
+    pub heap_patch: bool,
+}
+
+/// Where the memory a capture took from behind root views comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Memory {
+    /// The bytes the capture took, bound where the root views were.
+    #[default]
+    Captured,
+    /// A buffer of zeros where the capture's bytes would be: what a replay
+    /// had before it could read them (and what an unread source gives).
+    Zeros,
+    /// Nothing: the recorded buffers are bound, as a capture without the
+    /// memory gives.
+    Off,
+    /// The memory keyed by a root view's buffer (the capture's own source
+    /// buffers) is bound, but not the memory keyed by a bare address (the
+    /// bytes behind a buffer that died; `VICTORY_REPLAY_MEMORY=no-address`).
+    NoAddress,
+}
+
+impl Memory {
+    /// From `VICTORY_REPLAY_MEMORY` (`captured` unless told otherwise).
+    fn from_env() -> Memory {
+        memory_from(std::env::var("VICTORY_REPLAY_MEMORY").ok().as_deref())
+    }
+}
+
+/// [`Memory`] for a setting: `captured` or unset, `zeros`, `off`.
+fn memory_from(value: Option<&str>) -> Memory {
+    match value.map(str::trim) {
+        Some("zeros") | Some("zero") => Memory::Zeros,
+        Some("off") | Some("0") | Some("none") => Memory::Off,
+        Some("no-address") | Some("no_address") | Some("address-off") => Memory::NoAddress,
+        _ => Memory::Captured,
+    }
 }
 
 /// `--poke`: `bytes` over buffer `res` from byte `at`, in every copy of the
@@ -240,8 +305,65 @@ impl Default for Options {
             debug: false,
             breadcrumbs: false,
             pokes: Vec::new(),
+            queues: queues_from(std::env::var("VICTORY_REPLAY_QUEUES").ok().as_deref()),
+            trace: std::env::var("VICTORY_REPLAY_TRACE").is_ok_and(|v| v.trim() == "1"),
+            trace_list: std::env::var("VICTORY_REPLAY_TRACE_LIST")
+                .ok()
+                .and_then(|v| v.trim().parse().ok()),
+            memory: Memory::from_env(),
+            heap_patch: heap_patch_from(std::env::var("VICTORY_REPLAY_HEAP_PATCH").ok().as_deref()),
         }
     }
+}
+
+/// One copy of each descriptor heap, patched in place (`VICTORY_REPLAY_HEAP_PATCH`
+/// `0`/`off`/`no`: a copy per version, as before).
+fn heap_patch_from(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(str::trim),
+        Some("0") | Some("off") | Some("no") | Some("false")
+    )
+}
+
+/// Whether the work sent to queues other than the drawing one is replayed
+/// (`VICTORY_REPLAY_QUEUES`; `0`/`off`/`no`: left out).
+fn queues_from(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(str::trim),
+        Some("0") | Some("off") | Some("no") | Some("false")
+    )
+}
+
+/// The command-list type a recorded queue kind is (`D3D12_COMMAND_LIST_TYPE`:
+/// 0 drawing, 1 compute, 2 copy, 3 bundle). A kind a replay does not make is
+/// `None`.
+fn queue_list_type(kind: i32) -> Option<D3D12_COMMAND_LIST_TYPE> {
+    match kind {
+        0 => Some(D3D12_COMMAND_LIST_TYPE_DIRECT),
+        1 => Some(D3D12_COMMAND_LIST_TYPE_COMPUTE),
+        2 => Some(D3D12_COMMAND_LIST_TYPE_COPY),
+        _ => None,
+    }
+}
+
+/// The frame's work for queues other than the drawing one, in the order it
+/// was sent: `(before which drawing submission, its lists, its queue)`. Work
+/// before the first drawing submission has 0, work after the last has
+/// `steps`.
+fn events_by_step(events: &[wire::Event], steps: usize) -> Vec<(usize, Vec<u32>, u32)> {
+    let mut out = Vec::new();
+    let mut draws = 0usize;
+    for event in events {
+        match event {
+            wire::Event::Draw { .. } => draws += 1,
+            wire::Event::Other { queue, lists, .. } => {
+                if !lists.is_empty() {
+                    out.push((draws.min(steps), lists.clone(), *queue));
+                }
+            }
+        }
+    }
+    out
 }
 
 impl Options {
@@ -511,6 +633,456 @@ fn raw_twins_at() -> u32 {
     std::env::var("VICTORY_REPLAY_RAW_VIEWS").ok().and_then(|v| v.parse().ok()).unwrap_or(2_097_152)
 }
 
+// ---------------------------------------- views the card takes, or refuses --
+
+/// The format family a DXGI format belongs to: the typeless format of the
+/// family it is one of, or itself for the formats that have no typeless one.
+/// A view's format is made on a resource of its family ([`format_fits`]).
+fn format_family(format: i32) -> i32 {
+    match format {
+        1..=4 => 1,
+        5..=8 => 5,
+        9..=14 => 9,
+        15..=18 => 15,
+        19..=22 => 19,
+        23..=25 => 23,
+        27..=32 => 27,
+        33..=38 => 33,
+        39..=43 => 39,
+        44..=47 => 44,
+        48..=52 => 48,
+        53..=59 => 53,
+        60..=64 => 60,
+        70..=73 => 70,
+        74..=77 => 74,
+        78..=80 => 78,
+        81..=83 => 81,
+        84..=86 => 84,
+        87..=89 => 87,
+        90..=92 => 90,
+        other => other,
+    }
+}
+
+/// Whether `format` is a typeless DXGI format: a view of one is not a call the
+/// card takes (typeless formats are for resources; views name typed formats).
+fn is_typeless(format: i32) -> bool {
+    matches!(
+        format,
+        1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 74 | 78 | 81 | 84 | 87 | 90
+    )
+}
+
+/// Whether the card takes a view of format `format` on a resource of format
+/// `resource`: the same typed format, a depth resource read as its colour
+/// counterpart (D32_FLOAT as R32_FLOAT, ...), or a typed format of the family
+/// of a typeless resource.
+fn format_fits(format: i32, resource: i32) -> bool {
+    if format <= 0 || format >= 190 || is_typeless(format) {
+        return false;
+    }
+    if format == resource {
+        return true;
+    }
+    // A depth resource read as its colour counterpart.
+    if matches!(
+        (resource, format),
+        (40, 41) | (20, 21) | (45, 46) | (55, 56)
+    ) {
+        return true;
+    }
+    is_typeless(resource) && format_family(format) == format_family(resource)
+}
+
+/// Whether `format` can be a typed view's format at all (a typed null view
+/// takes no typeless one).
+fn format_is_typed(format: i32) -> bool {
+    format > 0 && format < 190 && !is_typeless(format)
+}
+
+/// The resource's kind a view dimension is of: 1 buffer, 2 Texture1D,
+/// 3 Texture2D, 4 Texture3D; `None` for a dimension no view of `kind` has.
+fn view_resource_dimension(kind: u8, dimension: i32) -> Option<u8> {
+    Some(match (kind, dimension) {
+        (slot::SRV, 1 | 11) => 1,
+        (slot::SRV, 2 | 3) => 2,
+        (slot::SRV, 4..=7 | 9 | 10) => 3,
+        (slot::SRV, 8) => 4,
+        (slot::UAV, 1) => 1,
+        (slot::UAV, 2 | 3) => 2,
+        (slot::UAV, 4 | 5) => 3,
+        (slot::UAV, 8) => 4,
+        (slot::RTV, 1 | 2) => 2,
+        (slot::RTV, 3..=6) => 3,
+        (slot::RTV, 7) => 4,
+        (slot::DSV, 1 | 2) => 2,
+        (slot::DSV, 3..=6) => 3,
+        _ => return None,
+    })
+}
+
+/// Whether `format` is a depth or depth-stencil format (a shader-resource view
+/// of a depth resource names its colour counterpart, not it).
+fn is_depth_format(format: i32) -> bool {
+    matches!(format, 20 | 40 | 45 | 55)
+}
+
+/// Whether the view `s` is one the card takes on `resource`: the recorded
+/// slot bytes can name a format or a dimension the resource was not made with
+/// (the heap held another view when they were taken), and `Create*View` for it
+/// is an invalid call that removes the device. `va` is the resource's GPU
+/// address (a constant buffer's location is relative to it).
+fn view_takes(s: &Slot, resource: &wire::Resource, va: u64) -> bool {
+    let d = &s.desc;
+    let at = |i: usize| u32::from_ne_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+    let format = at(0) as i32;
+    let view_dimension = at(4) as i32;
+    let flags = resource.desc.flags;
+    match s.kind {
+        slot::CBV => {
+            // A buffer's range in 256-byte steps (a constant buffer's start
+            // must be 256-byte aligned).
+            resource.desc.dimension == 1 && (va + s.address()) % 256 == 0 && at(8) % 256 == 0
+        }
+        slot::SRV | slot::UAV => {
+            let Some(resource_dimension) = view_resource_dimension(s.kind, view_dimension) else {
+                return false;
+            };
+            if resource_dimension != resource.desc.dimension as u8 {
+                return false;
+            }
+            // A resource can deny the access, and a UAV needs the flag.
+            if s.kind == slot::UAV {
+                if flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as i32 == 0 {
+                    return false;
+                }
+            } else if flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 as i32 != 0 {
+                return false;
+            }
+            if resource_dimension == 1 {
+                // A ray-tracing structure's view of its buffer, then the
+                // formats: a raw view names R32_TYPELESS, a structured one no
+                // format, and both need a buffer made without one; a typed
+                // view of a buffer made without one is fine, of one with a
+                // format has to fit it.
+                if view_dimension == 11 {
+                    return flags & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE.0 as i32
+                        != 0;
+                }
+                return if format == 0 || format == 39 {
+                    resource.desc.format == 0
+                } else if resource.desc.format == 0 {
+                    format_is_typed(format) && !is_depth_format(format)
+                } else {
+                    format_fits(format, resource.desc.format) && !is_depth_format(format)
+                };
+            }
+            if !format_fits(format, resource.desc.format) || is_depth_format(format) {
+                return false;
+            }
+            // The mip levels a shader-resource view names, the mip other kinds
+            // start at, and the slices, against what the resource has.
+            let mips = u32::from(resource.desc.mips).max(1);
+            let depth = u32::from(resource.desc.depth).max(1);
+            let slices_fit = |first: u32, size: u32, all: u32| {
+                first < all
+                    && (size == u32::MAX
+                        || size == 0
+                        || u64::from(first) + u64::from(size) <= u64::from(all))
+            };
+            let (detailed, levels, slices) = match (s.kind, view_dimension) {
+                // Shader-resource views: the mip, its levels, the slices.
+                (slot::SRV, 2 | 4 | 8 | 9) => (Some(at(16)), Some(at(20)), None),
+                (slot::SRV, 3 | 5 | 10) => (Some(at(16)), Some(at(20)), Some((at(24), at(28)))),
+                (slot::SRV, 6) => (None, None, None),
+                (slot::SRV, 7) => (None, None, Some((at(16), at(20)))),
+                // Unordered-access views: the mip, the slices.
+                (slot::UAV, 2) => (Some(at(16)), None, None),
+                (slot::UAV, 3) => (Some(at(16)), None, Some((at(20), at(24)))),
+                (slot::UAV, 4) => (Some(at(16)), None, None),
+                (slot::UAV, 5) => (Some(at(16)), None, Some((at(24), at(28)))),
+                (slot::UAV, 8) => (Some(at(16)), None, Some((at(20), at(24)))),
+                _ => return false,
+            };
+            if let Some(detailed) = detailed {
+                if detailed >= mips {
+                    return false;
+                }
+                if let Some(levels) = levels
+                    && levels != u32::MAX
+                    && levels != 0
+                    && u64::from(detailed) + u64::from(levels) > u64::from(mips)
+                {
+                    return false;
+                }
+            }
+            if let Some((first, size)) = slices {
+                // Cubes' slices count in cubes; the resource's depth in faces.
+                let all = if view_dimension == 10 { depth / 6 } else { depth };
+                if !slices_fit(first, size, all.max(1)) {
+                    return false;
+                }
+            }
+            // A multisampled view needs a multisampled resource.
+            if matches!(view_dimension, 6 | 7) != (resource.desc.samples[0] > 1) {
+                return false;
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Whether the card takes the render-target or depth view `s` on `resource`
+/// (`depth`: a depth-stencil view): the same rules as [`view_takes`], with a
+/// target's flag and a depth view's depth format.
+fn target_takes(depth_view: bool, s: &Slot, resource: &wire::Resource) -> bool {
+    let d = &s.desc;
+    let at = |i: usize| u32::from_ne_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+    let format = at(0) as i32;
+    let dimension = at(4) as i32;
+    let flags = resource.desc.flags;
+    let mips = u32::from(resource.desc.mips).max(1);
+    let array = u32::from(resource.desc.depth).max(1);
+    let samples = resource.desc.samples[0];
+    let slices = |first: u32, size: u32| {
+        first < array
+            && (size == u32::MAX || size == 0 || u64::from(first) + u64::from(size) <= u64::from(array))
+    };
+    if depth_view {
+        if flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as i32 == 0
+            || !is_depth_format(format)
+            || !format_fits(format, resource.desc.format)
+        {
+            return false;
+        }
+        match (dimension, resource.desc.dimension) {
+            (1 | 2, 2) => {}
+            (3 | 4, 3) => {}
+            (5 | 6, 3) if samples > 1 => {}
+            _ => return false,
+        }
+        match dimension {
+            1 | 3 => at(16) < mips,
+            2 | 4 => at(16) < mips && slices(at(20), at(24)),
+            6 => slices(at(16), at(20)),
+            _ => true,
+        }
+    } else {
+        if flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as i32 == 0
+            || is_depth_format(format)
+            || !format_fits(format, resource.desc.format)
+        {
+            return false;
+        }
+        match (dimension, resource.desc.dimension) {
+            (1 | 2, 2) => {}
+            (3 | 4, 3) => {}
+            (5 | 6, 3) if samples > 1 => {}
+            (7, 4) => {}
+            _ => return false,
+        }
+        match dimension {
+            1 | 3 | 7 => at(16) < mips,
+            2 => slices(at(20), at(24)),
+            4 => at(16) < mips && slices(at(24), at(28)),
+            6 => slices(at(16), at(20)),
+            _ => true,
+        }
+    }
+}
+
+/// Whether a recorded description alone makes a view the card takes: a null
+/// typed view (`res` names no resource) still needs a format and a dimension
+/// its kind has (a raw buffer view names R32_TYPELESS, as the host layer's own
+/// null buffer views do; a texture names a typed one).
+fn null_desc_takes(s: &Slot) -> bool {
+    let d = &s.desc;
+    let at = |i: usize| u32::from_ne_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+    let format = at(0) as i32;
+    let dimension = at(4) as i32;
+    match s.kind {
+        // The size of a null constant buffer's range (its location is 0).
+        slot::CBV => at(8) % 256 == 0,
+        slot::SRV => {
+            if dimension == 11 {
+                // A ray-tracing structure's view names no format.
+                format == 0
+            } else if dimension == 1 {
+                // A buffer: a structured view names no format, a raw one
+                // R32_TYPELESS (the host layer's own null buffer view), a
+                // typed one its.
+                format == 0 || format == 39 || (format_is_typed(format) && !is_depth_format(format))
+            } else {
+                format_is_typed(format)
+                    && !is_depth_format(format)
+                    && matches!(dimension, 2..=10)
+            }
+        }
+        slot::UAV => {
+            let uav = matches!(
+                format,
+                2..=4 | 6..=8 | 10..=14 | 16..=18 | 24..=26 | 28..=32 | 34..=38 | 41..=43
+                    | 49..=52 | 54..=59 | 61..=64
+            );
+            (uav || (dimension == 1 && (format == 0 || format == 39))) && matches!(dimension, 1..=8)
+        }
+        _ => true,
+    }
+}
+
+/// The most descriptors one `CopyDescriptorsSimple` copies (D3D12 refuses a
+/// bigger call: invalid, and it removes the device — this capture's bindless
+/// heap holds 4,194,304 views, and copying it whole was the descriptor-stage
+/// crash after the views were made).
+const COPY_AT_MOST: u32 = 1 << 16;
+
+/// What the loading after the descriptor heaps (the contents and the copies to
+/// restore from) is left of the card's memory: version heaps are made only
+/// from what is over this.
+const VERSION_ROOM: u64 = 3 << 30;
+
+/// Copies `count` descriptor slots `step` bytes apart, from `from` to `to`.
+///
+/// # Safety
+/// Both name slots of heaps of the view type, with `count` slots from each.
+unsafe fn copy_views(
+    device: &ID3D12Device,
+    count: u32,
+    step: usize,
+    to: D3D12_CPU_DESCRIPTOR_HANDLE,
+    from: D3D12_CPU_DESCRIPTOR_HANDLE,
+    kind: D3D12_DESCRIPTOR_HEAP_TYPE,
+) {
+    let at = |base: D3D12_CPU_DESCRIPTOR_HANDLE, i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: base.ptr + i as usize * step,
+    };
+    let mut done = 0;
+    while done < count {
+        let n = (count - done).min(COPY_AT_MOST);
+        // SAFETY: the caller's.
+        unsafe { device.CopyDescriptorsSimple(n, at(to, done), at(from, done), kind) };
+        done += n;
+    }
+}
+/// Whether `format`'s channels are integers (the class a typed null view has
+/// to keep: a view of the other class under a typed handle removes the device,
+/// our #335's null-UAV rule).
+fn format_is_int(format: i32) -> bool {
+    matches!(
+        format,
+        3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59 | 62 | 64
+    )
+}
+
+/// The format of a typed null unordered-access view replacing `format`: the
+/// recorded one when it can be a UAV's, else the class's (R32_FLOAT or
+/// R32_UINT — a typed handle of the other class removes the device, our
+/// #335's rule; typeless formats read as floats, as the host layer's null
+/// views have them).
+fn null_uav_format(format: i32) -> i32 {
+    let uav = matches!(
+        format,
+        2..=4 | 6..=8 | 10..=14 | 16..=18 | 24..=26 | 28..=32 | 34..=38 | 41..=43 | 49..=52 | 54..=59 | 61..=64
+    );
+    if uav {
+        format
+    } else if format_is_int(format) {
+        42 // R32_UINT
+    } else {
+        41 // R32_FLOAT
+    }
+}
+
+/// The format of a typed null shader-resource view replacing `format`: the
+/// recorded one when it can be one, else the class's (a depth resource reads
+/// as its colour format; typeless as floats).
+fn null_srv_format(format: i32) -> i32 {
+    match format {
+        40 | 41 => 41, // D32_FLOAT as R32_FLOAT, R32_FLOAT
+        20 | 55 => 41,
+        45 | 46 => 42,
+        _ if format_is_typed(format) => format,
+        _ if format_is_int(format) => 42,
+        _ => 41,
+    }
+}
+
+/// The default sampler: `MIN_MAG_MIP_POINT`, addressing clamped.
+fn default_sampler() -> D3D12_SAMPLER_DESC {
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxLOD: f32::MAX,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NONE,
+        ..Default::default()
+    }
+}
+
+/// The view a slot gets instead of one the card refuses: a typed null of the
+/// recorded kind and dimension, its format when a null view takes it, and one
+/// of its channel class otherwise (the host layer's own null views; a typed
+/// handle of the other class removes the device).
+///
+/// # Safety
+/// `at` is a slot of a heap of the view's type.
+unsafe fn null_view(
+    device: &ID3D12Device,
+    s: &Slot,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    sampler: bool,
+) {
+    let d = &s.desc;
+    let at32 = |i: usize| u32::from_ne_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+    let format = at32(0) as i32;
+    let dimension = at32(4) as i32;
+    // SAFETY: a slot of the heap, and a description of the view's kind.
+    unsafe {
+        match s.kind {
+            slot::CBV => device.CreateConstantBufferView(Some(&Default::default()), at),
+            slot::SAMPLER => device.CreateSampler(&default_sampler(), at),
+            slot::UAV => {
+                let dimension = if (1..=8).contains(&dimension) { dimension } else { 4 };
+                let d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT(null_uav_format(format)),
+                    ViewDimension: D3D12_UAV_DIMENSION(dimension),
+                    ..Default::default()
+                };
+                device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&d), at);
+            }
+            _ if dimension == 1 && format == 39 => {
+                // The host layer's null raw buffer view (`null_buffer_view`):
+                // R32_TYPELESS with the raw flag, reading zeros.
+                let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT(39),
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            NumElements: 1,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&d), at);
+            }
+            _ => {
+                let dimension = if (1..=11).contains(&dimension) { dimension } else { 4 };
+                let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT(null_srv_format(format)),
+                    ViewDimension: D3D12_SRV_DIMENSION(dimension),
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    ..Default::default()
+                };
+                device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&d), at);
+            }
+        }
+    }
+    let _ = sampler;
+}
 fn median(v: &[f64]) -> f64 {
     let mut v = v.to_vec();
     v.sort_by(f64::total_cmp);
@@ -729,6 +1301,30 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
     Ok(out)
 }
 
+/// Bytes the capture took from behind a root view of memory it knew no buffer
+/// for, in a buffer of the replay: the memory `[va, va + span)` there, as far
+/// as the capture read it (the bytes it did not read are zeros).
+struct RecordedMemory {
+    /// The address of the root view's memory.
+    va: u64,
+    /// Where the replay's buffer for it starts.
+    gpu: u64,
+    /// How far into that memory the buffer reaches (the furthest byte the
+    /// capture read, or the start of the memory for a CPU read).
+    span: u64,
+    _buffer: ID3D12Resource,
+}
+
+/// The bytes the capture took from behind a root view that names a recorded
+/// buffer (`views.bin`): the memory `[va, va + span)` where the replay puts
+/// that buffer at that root view, as far as the capture read it (zeros
+/// elsewhere). `zeros`: nothing was read; the replay must not bind the
+/// buffer's contents, which the capture cannot give.
+struct RootBytes {
+    gpu: u64,
+    zeros: bool,
+}
+
 struct Object {
     res: ID3D12Resource,
     va: u64,
@@ -761,6 +1357,26 @@ pub struct Player {
     /// Descriptor heaps by id, in their versions; each submission's version.
     descriptors: HashMap<u32, (Vec<Version>, u64)>,
     version_of: Vec<usize>,
+    /// Whether the heaps are patched in place, one copy, before each
+    /// submission (VICTORY_REPLAY_HEAP_PATCH; off: a copy per version).
+    heap_patch: bool,
+    /// What each submission writes into the heaps that changes them.
+    heap_patches: Vec<Vec<(u32, u32, Slot)>>,
+    /// The value each patched slot had at the frame's start, to put back
+    /// before the next loop.
+    heap_initial: HashMap<(u32, u32), Slot>,
+    /// How many slot writes were patched into the heaps in this run.
+    patched: u64,
+    /// A queue per kind and node the frame's work went to besides the
+    /// drawing one (`VICTORY_REPLAY_QUEUES`), and the fence their waits
+    /// use.
+    others: HashMap<u32, ID3D12CommandQueue>,
+    other_fence: Option<ID3D12Fence>,
+    other_wait: u64,
+    /// Lists sent in this run on those queues.
+    replayed_other: u64,
+    /// `VICTORY_REPLAY_QUEUES`: the work of those queues is replayed.
+    queue_work: bool,
     /// Render target and depth views by what they are of.
     targets: HashMap<Slot, D3D12_CPU_DESCRIPTOR_HANDLE>,
     _target_heaps: Vec<ID3D12DescriptorHeap>,
@@ -786,6 +1402,26 @@ pub struct Player {
     results: Option<ID3D12Resource>,
     /// Other buffers of ours that commands name.
     extra: HashMap<u32, ID3D12Resource>,
+    /// A buffer of zeros and its address: what root views of memory the
+    /// capture has no buffer for name (`root_view_address`; address 0 makes
+    /// the card read address 0 and stop, as the saved capture's
+    /// `victory: argument clamp` passes did).
+    zeroes: Option<(ID3D12Resource, u64)>,
+    /// The bytes the capture took from behind root views of memory it knew no
+    /// buffer for ([`wire::MemoryView`]): the replay's buffer of them, the
+    /// address they were at, and where they lie in the buffer.
+    memory: Vec<RecordedMemory>,
+    /// Where the memory behind root views comes from (`--memory`, an
+    /// experiment: the capture's bytes, zeros, or none).
+    memory_mode: Memory,
+    /// The bytes the capture took from behind root views that named recorded
+    /// buffers (`views.bin`, [`wire::RootMemory`]), by that buffer and the
+    /// offset a replay binds there: the bytes are at the same offsets from
+    /// where the replay's own buffer for it lies. `zeros` says the memory is
+    /// not in the capture: bind a buffer of zeros, not the buffer's contents.
+    root_memory: HashMap<(u32, u64), RootBytes>,
+    /// The buffers the root-keyed memory lies in, alive with the player.
+    root_buffers: Vec<ID3D12Resource>,
     commands: Vec<Vec<Cmd>>,
     /// Resources in the states of the start (not those of the end).
     fresh: bool,
@@ -849,6 +1485,39 @@ impl Player {
             .iter()
             .map(|l| Cmd::all(&l.commands.0))
             .collect::<std::result::Result<_, _>>()?;
+        // A queue for each kind and node the frame's other work went to: the
+        // commands recorded there are sent there again, in the frame's order.
+        let mut other_queues: HashMap<u32, ID3D12CommandQueue> = HashMap::new();
+        if options.queues {
+            let mut seen = HashSet::new();
+            for q in &frame.queues {
+                if q.kind == D3D12_COMMAND_LIST_TYPE_DIRECT.0 || !seen.insert(q.id) {
+                    continue;
+                }
+                let Some(kind) = queue_list_type(q.kind) else {
+                    continue;
+                };
+                // SAFETY: plain creation.
+                let made: windows::core::Result<ID3D12CommandQueue> = unsafe {
+                    device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: kind,
+                        NodeMask: q.node,
+                        ..Default::default()
+                    })
+                };
+                match made {
+                    Ok(queue) => {
+                        other_queues.insert(q.id, queue);
+                    }
+                    Err(e) => tracing::warn!(
+                        "no queue {} (kind {}, node {}) for the frame's other work: {e}",
+                        q.id,
+                        q.kind,
+                        q.node
+                    ),
+                }
+            }
+        }
         let names = std::fs::read_to_string(folder.join("names.txt")).map_or_else(|_| HashMap::new(), |t| read_names(&t));
         let mut player = Player {
             folder,
@@ -865,6 +1534,15 @@ impl Player {
             queries: HashMap::new(),
             descriptors: HashMap::new(),
             version_of: Vec::new(),
+            heap_patch: options.heap_patch,
+            heap_patches: Vec::new(),
+            heap_initial: HashMap::new(),
+            patched: 0,
+            others: other_queues,
+            other_fence: None,
+            other_wait: 0,
+            replayed_other: 0,
+            queue_work: options.queues,
             targets: HashMap::new(),
             _target_heaps: Vec::new(),
             masters: Vec::new(),
@@ -879,6 +1557,11 @@ impl Player {
             card_writes: HashSet::new(),
             results: None,
             extra: HashMap::new(),
+            zeroes: None,
+            memory: Vec::new(),
+            memory_mode: options.memory,
+            root_memory: HashMap::new(),
+            root_buffers: Vec::new(),
             commands,
             fresh: true,
             at: States::default(),
@@ -890,6 +1573,8 @@ impl Player {
             names,
             frame,
         };
+        player.make_zeroes()?;
+        player.make_memory()?;
         player.check()?;
         let mut steps: Vec<(&str, std::time::Duration)> = Vec::new();
         // Each stage is waited for: a card lost names the stage it was lost
@@ -987,24 +1672,87 @@ impl Player {
         if self.frame.submits.is_empty() {
             bail!("the capture has no submission");
         }
-        let unknown = self
+        let root_views: Vec<u64> = self
             .commands
             .iter()
             .flatten()
-            .filter(|c| {
-                matches!(
-                    c,
-                    Cmd::RootView {
-                        va: Va::Unknown { .. },
-                        ..
-                    }
-                )
+            .filter_map(|c| match c {
+                Cmd::RootView {
+                    va: Va::Unknown { address },
+                    ..
+                } => Some(*address),
+                _ => None,
             })
-            .count();
-        if unknown > 0 {
-            self.note(format!(
-                "{unknown} root views name memory in no known buffer: they are null in the replay"
-            ));
+            .collect();
+        if !root_views.is_empty() {
+            // Of those, whose bytes the capture took (a capture of this
+            // build: `wire::MemoryView`); the others read a buffer of zeros.
+            // A view the card read (`wire::source::CARD`) is card memory the
+            // CPU cannot read; the bytes are the same to the replay.
+            let recorded = self
+                .frame
+                .memory_views
+                .0
+                .iter()
+                .filter(|v| v.readable > 0 && !v.bytes.0.is_empty())
+                .map(|v| (v.va, v.at + v.bytes.0.len() as u64, v.source))
+                .collect::<Vec<_>>();
+            let held = |address: u64| {
+                recorded
+                    .iter()
+                    .find(|&&(va, span, _)| address >= va && address - va < span)
+                    .map(|&(_, _, source)| source)
+            };
+            let taken = root_views.iter().filter(|&&a| held(a).is_some()).count();
+            let with_card = root_views
+                .iter()
+                .filter(|&&a| held(a) == Some(wire::source::CARD))
+                .count();
+            let unknown = root_views.len();
+            if taken == unknown {
+                if with_card > 0 {
+                    self.note(format!(
+                        "{unknown} root views name memory in no known buffer: the bytes recorded behind them are read ({with_card} of them read with the card)"
+                    ));
+                } else {
+                    self.note(format!(
+                        "{unknown} root views name memory in no known buffer: the bytes recorded behind them are read"
+                    ));
+                }
+            } else if taken > 0 {
+                self.note(format!(
+                    "{unknown} root views name memory in no known buffer: {taken} read the bytes recorded behind them ({with_card} of them read with the card), {} a buffer of zeros",
+                    unknown - taken
+                ));
+            } else {
+                self.note(format!(
+                    "{unknown} root views name memory in no known buffer: they read a buffer of zeros"
+                ));
+            }
+        }
+        if !self.root_memory.is_empty() {
+            // Root views of recorded buffers: the capture may hold the
+            // memory behind them (read with the card), or say it could not.
+            let (mut card, mut zeros) = (0u64, 0u64);
+            for c in self.commands.iter().flatten() {
+                if let Cmd::RootView {
+                    va: Va::At { res, offset },
+                    ..
+                } = c
+                    && let Some(bytes) = self.root_memory.get(&(*res, *offset))
+                {
+                    if bytes.zeros {
+                        zeros += 1;
+                    } else {
+                        card += 1;
+                    }
+                }
+            }
+            if card + zeros > 0 {
+                self.note(format!(
+                    "{card} root views read the memory the capture took from behind the buffer they name; {zeros} read zeros there (the capture could not take it)"
+                ));
+            }
         }
         let views = self
             .commands
@@ -1072,6 +1820,301 @@ impl Player {
             Va::At { res, offset } => self.objects.get(res).map_or(0, |o| o.va + offset),
             _ => 0,
         }
+    }
+
+    /// A buffer of zeros and its address (16 MiB, in memory the PC sees: the
+    /// card reads zeros from it), made for the root views of memory the
+    /// capture has no buffer for.
+    fn make_zeroes(&mut self) -> Result<()> {
+        const BYTES: u64 = 16 << 20;
+        let (buffer, data) = gpu::buffer(
+            &self.device,
+            D3D12_HEAP_TYPE_UPLOAD,
+            BYTES,
+            D3D12_RESOURCE_FLAG_NONE,
+        )?;
+        // SAFETY: the mapping of the buffer just made, of BYTES bytes.
+        unsafe { std::ptr::write_bytes(data, 0, BYTES as usize) };
+        // SAFETY: a live buffer.
+        let va = unsafe { buffer.GetGPUVirtualAddress() };
+        self.zeroes = Some((buffer, va));
+        Ok(())
+    }
+
+    /// Buffers of the bytes the capture took from behind root views whose
+    /// memory a replay cannot trust from the recorded buffers: `frame.bin`'s
+    /// address-keyed views ([`wire::MemoryView`]) and `views.bin`'s
+    /// buffer-keyed ones ([`wire::RootMemory`]). The capture takes only the
+    /// windows a clamp pass reads, which may lie tens of megabytes into the
+    /// memory: one buffer stands for the memory from the root view's address
+    /// on, zeros where nothing was read. A root view may be a shader or
+    /// constant resource view (the memory in the PC's, mapped) or an
+    /// unordered-access one (which needs the card's memory).
+    fn make_memory(&mut self) -> Result<()> {
+        match self.memory_mode {
+            Memory::Off => {
+                self.note(
+                    "VICTORY_REPLAY_MEMORY=off: the recorded buffers are bound, as a capture without the memory gives"
+                        .into(),
+                );
+                return Ok(());
+            }
+            Memory::Zeros => {
+                if let Ok(views) = wire::Views::read(&self.folder.join("views.bin")) {
+                    for root in views.roots {
+                        self.root_memory
+                            .insert((root.res, root.offset), RootBytes { gpu: 0, zeros: true });
+                    }
+                }
+                self.note(
+                    "VICTORY_REPLAY_MEMORY=zeros: every root view with captured memory reads zeros"
+                        .into(),
+                );
+                return Ok(());
+            }
+            Memory::Captured | Memory::NoAddress => {}
+        }
+        if self.memory_mode == Memory::NoAddress {
+            self.note(
+                "VICTORY_REPLAY_MEMORY=no-address: the memory behind bare addresses (a buffer that died) is not bound; those root views read zeros"
+                    .into(),
+            );
+        }
+        let mut groups: BTreeMap<u64, Vec<wire::MemoryView>> = BTreeMap::new();
+        for view in &self.frame.memory_views.0 {
+            if view.bytes.0.is_empty() || view.readable == 0 {
+                continue;
+            }
+            groups.entry(view.va).or_default().push(view.clone());
+        }
+        let (mut made_buffers, mut made_bytes) = (0u32, 0u64);
+        for (va, views) in groups {
+            if self.memory_mode == Memory::NoAddress {
+                self.note(format!(
+                    "the memory behind {va:#x} (a buffer that died) is not bound: its root views read zeros"
+                ));
+                continue;
+            }
+            let span = views
+                .iter()
+                .map(|v| v.at + v.bytes.0.len() as u64)
+                .max()
+                .unwrap_or(0);
+            if span == 0 {
+                continue;
+            }
+            if span > super::record::MEMORY_SPAN {
+                self.note(format!(
+                    "a root view's memory at {va:#x} reaches {span:#x} in, further than a replay keeps: the furthest windows are left as zeros"
+                ));
+                continue;
+            }
+            let needs_uav = self.commands.iter().flatten().any(|c| {
+                matches!(
+                    c,
+                    Cmd::RootView {
+                        kind: slot::UAV,
+                        va: Va::Unknown { address },
+                        ..
+                    } if *address >= va && *address - va < span
+                )
+            });
+            let windows: Vec<(u64, &[u8])> =
+                views.iter().map(|v| (v.at, v.bytes.0.as_slice())).collect();
+            let buffer = if needs_uav {
+                self.memory_in_card(&windows, span)?
+            } else {
+                self.memory_in_the_pc(&windows, span)?
+            };
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            if gpu == 0 {
+                continue;
+            }
+            self.memory.push(RecordedMemory {
+                va,
+                gpu,
+                span,
+                _buffer: buffer,
+            });
+            made_buffers += 1;
+            made_bytes += span;
+        }
+        // The memory of root views that name recorded buffers, if the capture
+        // took it (`views.bin`; a capture of this build's recorder).
+        let views_path = self.folder.join("views.bin");
+        let views = match wire::Views::read(&views_path) {
+            Ok(views) => views,
+            Err(e) => {
+                if views_path.exists() {
+                    self.note(format!("the capture's views.bin: {e}"));
+                }
+                return Ok(());
+            }
+        };
+        let mut roots: BTreeMap<(u32, u64), Vec<wire::RootMemory>> = BTreeMap::new();
+        for root in views.roots {
+            roots.entry((root.res, root.offset)).or_default().push(root);
+        }
+        // The buffers stand for the memory from each root view's address on:
+        // a clamp may read its records a hundred megabytes in, so one buffer
+        // can be that long even when the windows are tiny. Cap the lot.
+        let mut spans: u64 = 0;
+        for (key, all) in roots {
+            let reads: Vec<&wire::RootMemory> = all
+                .iter()
+                .filter(|r| r.readable > 0 && !r.bytes.0.is_empty() && r.source != wire::source::ZEROS)
+                .collect();
+            let span = reads
+                .iter()
+                .map(|r| r.at + r.bytes.0.len() as u64)
+                .max()
+                .unwrap_or(0);
+            let too_long = reads.is_empty()
+                || span == 0
+                || span > super::record::MEMORY_SPAN
+                || spans.saturating_add(span) > MOST_ROOT_MEMORY;
+            if too_long {
+                if !reads.is_empty() {
+                    self.note(format!(
+                        "the memory a root view of buffer {} at {:#x} reaches {span:#x} in, further than a replay keeps (or past its total): zeros there",
+                        key.0, key.1
+                    ));
+                }
+                self.root_memory
+                    .insert(key, RootBytes { gpu: 0, zeros: true });
+                continue;
+            }
+            spans += span;
+            let needs_uav = key_is_uav(&self.commands, key);
+            let windows: Vec<(u64, &[u8])> =
+                reads.iter().map(|r| (r.at, r.bytes.0.as_slice())).collect();
+            let buffer = if needs_uav {
+                self.memory_in_card(&windows, span)?
+            } else {
+                self.memory_in_the_pc(&windows, span)?
+            };
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            if gpu == 0 {
+                self.root_memory.insert(
+                    key,
+                    RootBytes { gpu: 0, zeros: true },
+                );
+                continue;
+            }
+            if needs_uav {
+                self.note(format!(
+                    "the memory behind buffer {} at {:#x} is bound from the card's memory (an unordered-access root view names it)",
+                    key.0, key.1
+                ));
+            }
+            self.root_buffers.push(buffer);
+            self.root_memory.insert(key, RootBytes { gpu, zeros: false });
+            made_buffers += 1;
+            made_bytes += span;
+        }
+        if matches!(self.memory_mode, Memory::Captured | Memory::NoAddress) {
+            tracing::info!(
+                "replay: the capture's memory behind root views: {made_buffers} buffers, {} MB, {} root views bound from it",
+                made_bytes >> 20,
+                self.root_memory.len()
+            );
+        }
+        Ok(())
+    }
+
+    /// The recorded windows of one root view's memory in a buffer the PC sees
+    /// (a mapped upload buffer, which a shader or constant resource view may
+    /// name). The bytes of the windows, zeros elsewhere.
+    fn memory_in_the_pc(&self, windows: &[(u64, &[u8])], span: u64) -> Result<ID3D12Resource> {
+        let (buffer, data) = gpu::buffer(
+            &self.device,
+            D3D12_HEAP_TYPE_UPLOAD,
+            span,
+            D3D12_RESOURCE_FLAG_NONE,
+        )?;
+        // SAFETY: the mapping of the buffer just made, `span` bytes; the
+        // windows are inside it (the span is their furthest end).
+        unsafe {
+            std::ptr::write_bytes(data, 0, span as usize);
+            for (at, bytes) in windows {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.add(*at as usize), bytes.len());
+            }
+        }
+        Ok(buffer)
+    }
+
+    /// The recorded windows of one root view's memory in a buffer of the
+    /// card's (an unordered-access root view of it may be written by shaders;
+    /// upload memory cannot be). The windows are copied up from the PC through
+    /// a staging buffer, zeros elsewhere.
+    fn memory_in_card(&mut self, windows: &[(u64, &[u8])], span: u64) -> Result<ID3D12Resource> {
+        let (staging, data) =
+            gpu::buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, span, D3D12_RESOURCE_FLAG_NONE)?;
+        // SAFETY: the staging mapping, `span` bytes; the windows are in it.
+        unsafe {
+            std::ptr::write_bytes(data, 0, span as usize);
+            for (at, bytes) in windows {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.add(*at as usize), bytes.len());
+            }
+        }
+        let (buffer, _) = gpu::buffer(
+            &self.device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            span,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )?;
+        // Piece by piece: a buffer of hundreds of megabytes is not one copy.
+        const PIECE: u64 = 8 << 20;
+        for at in (0..span).step_by(PIECE as usize) {
+            let len = PIECE.min(span - at);
+            self.worker.run(|list| {
+                // SAFETY: an open list; the two buffers are live and the copy
+                // lies in them.
+                unsafe {
+                    list.ResourceBarrier(&[gpu::transition(
+                        &buffer,
+                        ALL,
+                        COMMON,
+                        COPY_DEST,
+                    )]);
+                    list.CopyBufferRegion(&buffer, at, &staging, at, len);
+                    list.ResourceBarrier(&[gpu::transition(
+                        &buffer,
+                        ALL,
+                        COPY_DEST,
+                        COMMON,
+                    )]);
+                }
+            })?;
+        }
+        drop(staging);
+        Ok(buffer)
+    }
+
+    /// The address a root view is set to: where the capture's buffer is, or a
+    /// buffer of zeros for memory the capture has no buffer for (a root view
+    /// of address 0 makes the card read from 0 and stop: the saved capture's
+    /// `victory: argument clamp` dispatch did, 0x887A0006).
+    fn root_view_address(&self, va: &Va) -> u64 {
+        let zeros = self.zeroes.as_ref().map(|(_, zeros)| *zeros);
+        match va {
+            Va::At { res, offset } => {
+                if let Some(gpu) = root_memory_at(&self.root_memory, *res, *offset) {
+                    // The capture could not give this buffer's memory (0):
+                    // zeros, never whatever the replay's buffer holds.
+                    return if gpu == 0 { zeros.unwrap_or(0) } else { gpu };
+                }
+            }
+            Va::Unknown { address } => {
+                if let Some(at) = recorded_address(&self.memory, *address) {
+                    return at;
+                }
+            }
+            Va::Null {} => {}
+        }
+        root_address(self.va(va), zeros)
     }
 
     fn make_resources(&mut self, buffers: Buffers, only: &[String]) -> Result<()> {
@@ -1393,6 +2436,143 @@ impl Player {
         )
     }
 
+    /// Logs every command of a list as it is put into the replayed list: what
+    /// runs, with which pipeline, and the arguments it is given
+    /// (`--trace-list`): the command a card is lost in is the last one logged
+    /// (the whole list is one execution, so what the card last ran is the
+    /// riskiest of them, which its arguments show).
+    fn trace_commands(&self, place: usize, cmds: &[Cmd]) {
+        for (i, c) in cmds.iter().enumerate() {
+            tracing::info!("replay: list {place} command {i}: {}", self.command_text(c));
+        }
+    }
+
+    /// One command for `--trace-list`: its kind, pipeline where it has one,
+    /// and the arguments that matter (root constants, an indirect's arguments,
+    /// a copy's resources, dispatch and draw counts).
+    fn command_text(&self, c: &Cmd) -> String {
+        let words = |all: &[u32]| {
+            let first: Vec<String> = all.iter().take(8).map(|w| format!("{w:#x}")).collect();
+            if all.len() > 8 {
+                format!("{} … ({} words)", first.join(", "), all.len())
+            } else {
+                first.join(", ")
+            }
+        };
+        match c {
+            Cmd::Pipeline { pso } => format!("pipeline {pso} \"{}\"", self.pipeline_name(*pso)),
+            Cmd::RootSignature { graphics, root } => format!(
+                "{} root signature {root}",
+                if *graphics { "graphics" } else { "compute" }
+            ),
+            Cmd::Heaps { heaps } => format!("heaps {heaps:?}"),
+            Cmd::Table {
+                graphics,
+                param,
+                heap,
+                slot,
+            } => format!(
+                "{} table param {param} heap {heap} slot {slot}",
+                if *graphics { "graphics" } else { "compute" }
+            ),
+            Cmd::Constants {
+                graphics,
+                param,
+                offset,
+                values,
+            } => format!(
+                "{} constants param {param} offset {offset}: [{}]",
+                if *graphics { "graphics" } else { "compute" },
+                words(values)
+            ),
+            Cmd::RootView {
+                graphics,
+                kind,
+                param,
+                va,
+            } => format!(
+                "{} root view kind {kind} param {param} {va:?}",
+                if *graphics { "graphics" } else { "compute" }
+            ),
+            Cmd::Dispatch { groups } => format!("dispatch groups {groups:?}"),
+            Cmd::DispatchMesh { groups } => format!("mesh dispatch groups {groups:?}"),
+            Cmd::Draw {
+                vertices,
+                instances,
+                first,
+                first_instance,
+            } => format!(
+                "draw {vertices} vertices from {first}, {instances} instances from {first_instance}"
+            ),
+            Cmd::DrawIndexed {
+                indices,
+                instances,
+                first,
+                base,
+                first_instance,
+            } => format!(
+                "indexed draw {indices} indices from {first} base {base}, {instances} instances from {first_instance}"
+            ),
+            Cmd::Indirect {
+                signature,
+                most,
+                args,
+                at,
+                count,
+                count_at,
+            } => format!(
+                "indirect signature {signature} at most {most} arguments of buffer {args} at {at:#x}{}",
+                if *count == 0 {
+                    String::new()
+                } else {
+                    format!(", count of buffer {count} at {count_at:#x}")
+                }
+            ),
+            Cmd::CopyBuffer {
+                dst,
+                dst_at,
+                src,
+                src_at,
+                len,
+            } => format!("copy {len} bytes {src} at {src_at:#x} -> {dst} at {dst_at:#x}"),
+            Cmd::CopyResource { dst, src } => format!("copy {src} -> {dst}"),
+            Cmd::CopyTexture { dst, src, .. } => format!("copy texture {src:?} -> {dst:?}"),
+            Cmd::Barriers { all } => format!("{} barriers", all.len()),
+            Cmd::Enhanced { globals, buffers, textures } => format!(
+                "enhanced barriers: {} global, {} buffer, {} texture",
+                globals.len(),
+                buffers.len(),
+                textures.len()
+            ),
+            Cmd::Targets { colors, depth } => format!(
+                "targets: {} colours, depth {}",
+                colors.len(),
+                depth.is_some()
+            ),
+            Cmd::ClearDepth { .. } => "clear depth".to_string(),
+            Cmd::ClearTarget { .. } => "clear target".to_string(),
+            Cmd::WriteImmediate { all } => format!("{} immediate writes", all.len()),
+            Cmd::IndexBuffer { view } => format!("index buffer {view:?}"),
+            Cmd::VertexBuffers { start, count, views } => {
+                format!("vertex buffers from {start} ({count}): {}", views.as_ref().map_or(0, Vec::len))
+            }
+            Cmd::Viewports { all } => format!("{} viewports", all.len()),
+            Cmd::Scissors { all } => format!("{} scissors", all.len()),
+            Cmd::Topology { kind } => format!("topology {kind}"),
+            Cmd::BlendFactor { factor } => format!("blend factor {factor:?}"),
+            Cmd::StencilRef { value } => format!("stencil ref {value}"),
+            Cmd::DepthBounds { min, max } => format!("depth bounds {min}..{max}"),
+            Cmd::Discard { res, .. } => format!("discard {res}"),
+            Cmd::BeginQuery { heap, kind, index } => format!("begin query {heap} kind {kind} index {index}"),
+            Cmd::EndQuery { heap, kind, index } => format!("end query {heap} kind {kind} index {index}"),
+            Cmd::ResolveQuery { heap, kind, first, count, dst, at } => format!(
+                "resolve queries {heap} kind {kind} from {first} ({count}) -> buffer {dst} at {at:#x}"
+            ),
+            Cmd::Resolve { dst, src, .. } => format!("resolve {src} -> {dst}"),
+            Cmd::ResolveRegion { dst, src, .. } => format!("resolve region {src:?} -> {dst}"),
+        }
+    }
+
     /// The program names of the title's shaders of a pipeline (`names.txt`).
     fn program_names(&self, p: &wire::Pipeline) -> Vec<&str> {
         p.name
@@ -1415,18 +2595,99 @@ impl Player {
             .collect()
     }
 
-    /// Makes a view; one of a resource that is not there is null.
+    /// The card's removal reason, while it is there `None`.
+    fn removed(&self) -> Option<windows::core::Error> {
+        // SAFETY: a plain query.
+        unsafe { self.device.GetDeviceRemovedReason() }.err()
+    }
+
+
+    /// Makes a view; one of a resource that is not there is null. `heap` and
+    /// `slot` name the slot for what a lost card says. `Ok(false)`: the
+    /// recorded view is one the card refuses (a format or dimension the
+    /// resource was not made with) and a typed null view is made in its place.
     ///
     /// # Safety
     /// `at` is a slot of a heap of the view's type.
-    unsafe fn view(&self, s: &Slot, at: D3D12_CPU_DESCRIPTOR_HANDLE, sampler: bool) {
+    unsafe fn view(
+        &self,
+        heap: u32,
+        slot: u32,
+        s: &Slot,
+        at: D3D12_CPU_DESCRIPTOR_HANDLE,
+        sampler: bool,
+    ) -> Result<bool> {
         let gone = s.res != NONE && !self.objects.contains_key(&s.res);
-        let res = self.objects.get(&s.res).map(|o| &o.res);
+        let object = self.objects.get(&s.res);
+        let res = object.map(|o| &o.res);
         let counter = self.objects.get(&s.counter).map(|o| &o.res);
+        let recorded = s.described != 0 && !gone;
+        let format = i32::from_ne_bytes(s.desc[0..4].try_into().unwrap_or_default());
+        let dimension = i32::from_ne_bytes(s.desc[4..8].try_into().unwrap_or_default());
+        tracing::debug!(
+            heap,
+            slot,
+            kind = s.kind,
+            described = s.described,
+            res = s.res,
+            gone,
+            counter = s.counter,
+            counter_view = counter.is_some(),
+            sampler,
+            desc = ?&s.desc[..16],
+            "a view of a descriptor heap"
+        );
+        // A recorded view whose bytes name a format or dimension the resource
+        // was not made with is a call the card refuses (and removes the device
+        // for): the slot gets a typed null view instead, and the warning says
+        // what the capture had there.
+        let refused = recorded
+            && s.kind != slot::SAMPLER
+            && !match object {
+                Some(o) => self
+                    .frame
+                    .resources
+                    .get(o.index)
+                    .is_some_and(|r| view_takes(s, r, o.va)),
+                // A null typed view names no resource: its description alone
+                // has to be one the card takes.
+                None => null_desc_takes(s),
+            };
+        if refused {
+            // A recorded view the card refuses (a format or dimension the
+            // resource was not made with; the recorded bytes can be of another
+            // view than the slot's) is not one the game made: a view of the
+            // resource with the recorded format would feed the shader data of
+            // a format it does not hold (the relaxed-view run: PSNR 1.7 dB).
+            // The slot gets a typed null view, so what it holds reads zeros of
+            // the class the capture's shader expects.
+            if let Some(o) = object {
+                let resource = self.frame.resources.get(o.index);
+                tracing::debug!(
+                    heap,
+                    slot,
+                    kind = s.kind,
+                    format,
+                    dimension,
+                    res = s.res,
+                    resource = ?resource.map(|r| (r.name.as_str(), r.desc.format, r.desc.dimension)),
+                    "a recorded view the card would refuse: the slot is made a null view"
+                );
+            }
+            // SAFETY: a slot of the heap.
+            unsafe { null_view(&self.device, s, at, sampler) };
+            if self.removed().is_some() {
+                bail!(
+                    "the card was lost making the null view of descriptor heap {heap} slot {slot} in place of a refused one{}",
+                    self.lost()
+                );
+            }
+            return Ok(false);
+        }
         // The descriptions lie in the slot unaligned.
         // SAFETY: the slot's description is of its kind; the resources live.
         unsafe {
-            match (s.kind, s.described != 0 && !gone) {
+            match (s.kind, recorded) {
                 (slot::CBV, described) => {
                     let mut d: D3D12_CONSTANT_BUFFER_VIEW_DESC = Default::default();
                     if described && let Some(o) = self.objects.get(&s.res) {
@@ -1506,6 +2767,22 @@ impl Player {
                 }
             }
         }
+        // A card lost making this view is lost to this view: name the slot and
+        // what it holds, which the removal reason alone does not (a typed null
+        // or counter view, or a format the card does not take for it).
+        if let Some(e) = self.removed() {
+            let desc: String = s.desc.iter().map(|b| format!("{b:02x}")).collect();
+            bail!(
+                "the card was lost making the view of descriptor heap {heap} slot {slot}: kind {}, described {}, res {}, gone {gone}, counter {}, desc {desc}, resource {:?}: {e}{}",
+                s.kind,
+                s.described,
+                s.res,
+                s.counter,
+                self.objects.get(&s.res).and_then(|o| self.frame.resources.get(o.index)).map(|r| (r.name.as_str(), r.desc.format, r.desc.dimension)),
+                self.lost()
+            );
+        }
+        Ok(true)
     }
 
     /// The raw twin `twin` (slot `at`) of buffer view `main` moved to where
@@ -1540,56 +2817,98 @@ impl Player {
     }
 
     fn make_descriptors(&mut self) -> Result<()> {
-        // A submission whose views replace ones that were in use gets a
-        // version of the heaps of its own: lists are sent without waiting,
-        // so a heap cannot be written between them.
-        let mut now: HashMap<(u32, u32), Slot> = HashMap::new();
-        let replaced: HashSet<(u32, u32)> = self
-            .frame
-            .submits
-            .iter()
-            .flat_map(|s| s.views.iter().map(|v| (v.0, v.1)))
-            .collect();
-        for h in &self.frame.descriptor_heaps {
-            for (id, i) in replaced.iter().filter(|k| k.0 == h.id) {
-                let k = h.runs.partition_point(|run| run.0 <= *i);
-                if let Some((first, n, s)) = k.checked_sub(1).and_then(|k| h.runs.get(k))
-                    && i - first < *n
-                {
-                    now.insert((*id, *i), *s);
-                }
-            }
-        }
-        // What each version changes against the one before.
+        // What each version changes against the one before (off: a copy per
+        // version), or the writes each submission patches in before it runs
+        // (on: one copy of each heap, written between the submissions).
         let mut versions: Vec<Vec<(u32, u32, Slot)>> = vec![Vec::new()];
-        let mut touched: HashSet<(u32, u32)> = HashSet::new();
-        for s in &self.frame.submits {
-            let live =
-                |old: Option<&Slot>| old.is_some_and(|o| o.kind == slot::SAMPLER || o.res != NONE);
-            let news: Vec<&(u32, u32, Slot)> = s
-                .views
+        if self.heap_patch {
+            let runs: HashMap<u32, Vec<(u32, u32, Slot)>> = self
+                .frame
+                .descriptor_heaps
                 .iter()
-                .filter(|(h, i, v)| now.get(&(*h, *i)) != Some(v))
+                .map(|h| (h.id, h.runs.clone()))
                 .collect();
-            if news
+            let submits: Vec<Vec<(u32, u32, Slot)>> =
+                self.frame.submits.iter().map(|s| s.views.clone()).collect();
+            let (initial, patches) = heap_writes(&runs, &submits);
+            self.version_of = vec![0; self.frame.submits.len()];
+            self.heap_initial = initial;
+            self.heap_patches = patches;
+        } else {
+            // A submission whose views replace ones that were in use gets a
+            // version of the heaps of its own: lists are sent without waiting,
+            // so a heap cannot be written between them.
+            let mut now: HashMap<(u32, u32), Slot> = HashMap::new();
+            let replaced: HashSet<(u32, u32)> = self
+                .frame
+                .submits
                 .iter()
-                .any(|(h, i, _)| live(now.get(&(*h, *i))) || touched.contains(&(*h, *i)))
-            {
-                versions.push(Vec::new());
-                touched.clear();
-            }
-            for (h, i, v) in news {
-                now.insert((*h, *i), *v);
-                touched.insert((*h, *i));
-                if let Some(last) = versions.last_mut() {
-                    last.push((*h, *i, *v));
+                .flat_map(|s| s.views.iter().map(|v| (v.0, v.1)))
+                .collect();
+            for h in &self.frame.descriptor_heaps {
+                for (id, i) in replaced.iter().filter(|k| k.0 == h.id) {
+                    let k = h.runs.partition_point(|run| run.0 <= *i);
+                    if let Some((first, n, s)) = k.checked_sub(1).and_then(|k| h.runs.get(k))
+                        && i - first < *n
+                    {
+                        now.insert((*id, *i), *s);
+                    }
                 }
             }
-            self.version_of.push(versions.len() - 1);
+            let mut touched: HashSet<(u32, u32)> = HashSet::new();
+            for s in &self.frame.submits {
+                let live = |old: Option<&Slot>| {
+                    old.is_some_and(|o| o.kind == slot::SAMPLER || o.res != NONE)
+                };
+                let news: Vec<&(u32, u32, Slot)> = s
+                    .views
+                    .iter()
+                    .filter(|(h, i, v)| now.get(&(*h, *i)) != Some(v))
+                    .collect();
+                if news
+                    .iter()
+                    .any(|(h, i, _)| live(now.get(&(*h, *i))) || touched.contains(&(*h, *i)))
+                {
+                    versions.push(Vec::new());
+                    touched.clear();
+                }
+                for (h, i, v) in news {
+                    now.insert((*h, *i), *v);
+                    touched.insert((*h, *i));
+                    if let Some(last) = versions.last_mut() {
+                        last.push((*h, *i, *v));
+                    }
+                }
+                self.version_of.push(versions.len() - 1);
+            }
         }
         let mut made = HashMap::new();
         let mut full = 0;
+        // Recorded views the card refuses (a format or dimension the resource
+        // was not made with): their slots are made null views instead (iew).
+        let mut refused = 0u64;
         for h in &self.frame.descriptor_heaps {
+            // What the versions of this heap cost on the card (a whole heap
+            // again each): said once, for the memory the frame's loading
+            // needs (`VERSION_ROOM`).
+            let h_versions = versions
+                .iter()
+                .filter(|changes| changes.iter().any(|(id, _, _)| *id == h.id))
+                .count();
+            // SAFETY: a plain query.
+            let slot_bytes = unsafe {
+                self.device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE(h.kind))
+            } as u64;
+            tracing::info!(
+                heap = h.id,
+                kind = h.kind,
+                count = h.count,
+                runs = h.runs.len(),
+                versions = h_versions,
+                bytes_per_version = u64::from(h.count) * slot_bytes,
+                "a descriptor heap of the frame"
+            );
             let sampler = h.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0;
             let kind = D3D12_DESCRIPTOR_HEAP_TYPE(h.kind);
             let make = |flags| -> windows::core::Result<ID3D12DescriptorHeap> {
@@ -1602,7 +2921,62 @@ impl Player {
                 // SAFETY: plain creation.
                 unsafe { self.device.CreateDescriptorHeap(&d) }
             };
-            let cpu = make(D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?;
+            if self.heap_patch {
+                // One copy of the heap, written between the submissions:
+                // what a submission's recorded writes change is patched in
+                // before it runs (`Player::patch_views`), with the card
+                // waited for, so no list sees a later submission's views.
+                let heap = make(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE).with_context(|| {
+                    format!(
+                        "making the patched descriptor heap {} ({} slots, kind {})",
+                        h.id, h.count, h.kind
+                    )
+                })?;
+                // SAFETY: slots of the heap just made; threads write other
+                // ones.
+                let step = unsafe {
+                    self.device.GetDescriptorHandleIncrementSize(kind) as usize
+                };
+                unsafe {
+                    let start = heap.GetCPUDescriptorHandleForHeapStart();
+                    let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: start.ptr + i as usize * step,
+                    };
+                    self.view(h.id, 0, &Slot::EMPTY, start, sampler)?;
+                    if h.count > 1 {
+                        // SAFETY: the heap's slots; sources and destinations
+                        // do not overlap.
+                        copy_views(&self.device, h.count - 1, step, at(1), start, kind);
+                    }
+                    for (first, n, s) in &h.runs {
+                        refused += u64::from(!self.view(h.id, *first, s, at(*first), sampler)?);
+                        for i in 1..*n {
+                            self.device
+                                .CopyDescriptorsSimple(1, at(first + i), at(*first), kind);
+                        }
+                    }
+                    if self.removed().is_some() {
+                        bail!(
+                            "the card was lost making the patched descriptor heap {} ({} slots, kind {}, sampler {}){}",
+                            h.id,
+                            h.count,
+                            h.kind,
+                            sampler,
+                            self.lost()
+                        );
+                    }
+                }
+                // SAFETY: a heap this play made.
+                let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart() }.ptr;
+                made.insert(h.id, (vec![Version { heap, gpu }], step as u64));
+                continue;
+            }
+            let cpu = make(D3D12_DESCRIPTOR_HEAP_FLAG_NONE).with_context(|| {
+                format!(
+                    "making the CPU-side view heap {} ({} slots, kind {})",
+                    h.id, h.count, h.kind
+                )
+            })?;
             // SAFETY: slots of the heap just made; threads write other ones.
             unsafe {
                 let step = self.device.GetDescriptorHandleIncrementSize(kind) as usize;
@@ -1610,21 +2984,39 @@ impl Player {
                 let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
                     ptr: start.ptr + i as usize * step,
                 };
-                self.view(&Slot::EMPTY, start, sampler);
-                let mut filled = 1;
-                while filled < h.count {
-                    let n = filled.min(h.count - filled).min(1 << 16);
-                    // Sources and destinations do not overlap.
-                    self.device
-                        .CopyDescriptorsSimple(n, at(filled), start, kind);
-                    filled += n;
+                self.view(h.id, 0, &Slot::EMPTY, start, sampler)?;
+                if h.count > 1 {
+                    // SAFETY: the heap's slots; sources and destinations do
+                    // not overlap.
+                    copy_views(&self.device, h.count - 1, step, at(1), start, kind);
+                }
+                if self.removed().is_some() {
+                    bail!(
+                        "the card was lost copying the null view into the slots of descriptor heap {} ({} slots, kind {}, sampler {}){}",
+                        h.id,
+                        h.count,
+                        h.kind,
+                        sampler,
+                        self.lost()
+                    );
                 }
                 for (first, n, s) in &h.runs {
-                    self.view(s, at(*first), sampler);
+                    refused += u64::from(!self.view(h.id, *first, s, at(*first), sampler)?);
                     for i in 1..*n {
                         self.device
                             .CopyDescriptorsSimple(1, at(first + i), at(*first), kind);
                     }
+                }
+                if self.removed().is_some() {
+                    bail!(
+                        "the card was lost copying the views of descriptor heap {} ({} slots, {} runs, kind {}, sampler {}){}",
+                        h.id,
+                        h.count,
+                        h.runs.len(),
+                        h.kind,
+                        sampler,
+                        self.lost()
+                    );
                 }
                 // Twins moved where their views begin (`move_twin`).
                 let raw = raw_twins_at();
@@ -1652,9 +3044,10 @@ impl Player {
                 for changes in &versions {
                     let mine: Vec<&(u32, u32, Slot)> =
                         changes.iter().filter(|(id, _, _)| *id == h.id).collect();
+                    tracing::debug!(heap = h.id, version = all.len(), changes = mine.len(), "a descriptor heap version");
                     for (_, i, s) in &mine {
                         if *i < h.count {
-                            self.view(s, at(*i), sampler);
+                            refused += u64::from(!self.view(h.id, *i, s, at(*i), sampler)?);
                             current.insert(*i, *s);
                         }
                     }
@@ -1678,7 +3071,26 @@ impl Player {
                         all.push(same);
                         continue;
                     }
-                    let heap = match make(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
+                    // A version heap is every slot of the heap again (128 MB
+                    // for this capture's 4,194,304-slot view heap) and the
+                    // frame replaces views over 40 submissions: past what the
+                    // card has to spare, the changes go into the last one, as
+                    // when a heap cannot be made (the loading after this needs
+                    // its room too: the contents and the copies to restore
+                    // from).
+                    let version_bytes = u64::from(h.count) * step as u64;
+                    let roomy = all.is_empty()
+                        || self.room().is_none_or(|room| {
+                            version_bytes <= room.saturating_sub(VERSION_ROOM) / 2
+                        });
+                    let made = if roomy {
+                        make(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
+                    } else {
+                        Err(windows::core::Error::from(
+                            windows::Win32::Foundation::E_OUTOFMEMORY,
+                        ))
+                    };
+                    let heap = match made {
                         Ok(heap) => heap,
                         // Room for no more of them: the changes go into the
                         // last one, and lists before see them too.
@@ -1691,8 +3103,11 @@ impl Player {
                                 heap: ID3D12DescriptorHeap::clone(heap),
                                 gpu: *gpu,
                             };
-                            self.device.CopyDescriptorsSimple(
+                            // SAFETY: slots of both heaps.
+                            copy_views(
+                                &self.device,
                                 h.count,
+                                step,
                                 same.heap.GetCPUDescriptorHandleForHeapStart(),
                                 start,
                                 kind,
@@ -1700,18 +3115,68 @@ impl Player {
                             all.push(same);
                             continue;
                         }
-                        Err(e) => return Err(e.into()),
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!(
+                                    "making version heap {} of descriptor heap {} ({} slots, {} bytes)",
+                                    all.len(),
+                                    h.id,
+                                    h.count,
+                                    version_bytes
+                                )
+                            });
+                        }
                     };
-                    self.device.CopyDescriptorsSimple(
+                    if self.removed().is_some() {
+                        bail!(
+                            "the card was lost making version heap {} of descriptor heap {} ({} slots, {} bytes){}",
+                            all.len(),
+                            h.id,
+                            h.count,
+                            u64::from(h.count) * { self.device.GetDescriptorHandleIncrementSize(kind) as u64 },
+                            self.lost()
+                        );
+                    }
+                    // SAFETY: slots of the version heap and the one read.
+                    copy_views(
+                        &self.device,
                         h.count,
+                        step,
                         heap.GetCPUDescriptorHandleForHeapStart(),
                         start,
                         kind,
                     );
+                    if self.removed().is_some() {
+                        bail!(
+                            "the card was lost copying the views into version heap {} of descriptor heap {} ({} slots){}",
+                            all.len(),
+                            h.id,
+                            h.count,
+                            self.lost()
+                        );
+                    }
                     let gpu = heap.GetGPUDescriptorHandleForHeapStart().ptr;
+                    tracing::debug!(
+                        heap = h.id,
+                        version = all.len(),
+                        count = h.count,
+                        "a descriptor heap version made"
+                    );
                     all.push(Version { heap, gpu });
                 }
                 made.insert(h.id, (all, step as u64));
+                // A card lost making this heap's views is lost in this heap:
+                // say which, with what the system knows of it (`lost`).
+                if self.removed().is_some() {
+                    bail!(
+                        "the card was lost making the views of descriptor heap {} ({} slots, {} runs, sampler {}){}",
+                        h.id,
+                        h.count,
+                        h.runs.len(),
+                        sampler,
+                        self.lost()
+                    );
+                }
                 if moved > 0 {
                     tracing::info!(heap = h.id, moved, "raw twins moved where their views begin (VICTORY_REPLAY_MOVED_TWINS)");
                     self.notes.push(format!(
@@ -1721,16 +3186,24 @@ impl Player {
             }
         }
         self.descriptors = made;
-        if versions.len() > 1 {
-            self.notes.push(format!(
-                "{} versions of the descriptor heaps (views replaced during the frame)",
-                versions.len()
-            ));
-        }
-        if full > 0 {
+        if self.heap_patch {
+            let slots: usize = self.heap_patches.iter().map(Vec::len).sum();
+            let at: usize = self.heap_patches.iter().filter(|p| !p.is_empty()).count();
             self.note(format!(
-                "{full} versions of descriptor heaps had no room: earlier lists see later views"
+                "descriptor heaps are patched in place, one copy of each, before the submissions that change them: {slots} slot writes over {at} submissions (VICTORY_REPLAY_HEAP_PATCH=0: a copy per version)"
             ));
+        } else {
+            if versions.len() > 1 {
+                self.notes.push(format!(
+                    "{} versions of the descriptor heaps (views replaced during the frame)",
+                    versions.len()
+                ));
+            }
+            if full > 0 {
+                self.note(format!(
+                    "{full} versions of descriptor heaps had no room: earlier lists see later views"
+                ));
+            }
         }
         // Render target and depth views.
         let mut views: [HashSet<Slot>; 2] = Default::default();
@@ -1765,6 +3238,41 @@ impl Player {
                 let mut at = heap.GetCPUDescriptorHandleForHeapStart();
                 for s in all {
                     let res = self.objects.get(&s.res).map(|o| &o.res);
+                    let format = i32::from_ne_bytes(s.desc[0..4].try_into().unwrap_or_default());
+                    let dimension = i32::from_ne_bytes(s.desc[4..8].try_into().unwrap_or_default());
+                    tracing::debug!(
+                        render_target = i == 0,
+                        described = s.described,
+                        res = s.res,
+                        made = res.is_some(),
+                        format,
+                        dimension,
+                        "a render target or depth view"
+                    );
+                    // A recorded target view whose bytes name another resource
+                    // is a call the card refuses (and removes the device for):
+                    // the slot is made a null view instead.
+                    let resource = self
+                        .objects
+                        .get(&s.res)
+                        .and_then(|o| self.frame.resources.get(o.index));
+                    let takes = s.described == 0
+                        || resource.is_some_and(|r| target_takes(i == 1, s, r));
+                    if s.described != 0 && !takes {
+                        refused += 1;
+                        tracing::warn!(
+                            render_target = i == 0,
+                            res = s.res,
+                            format,
+                            dimension,
+                            resource = ?resource.map(|r| (r.name.as_str(), r.desc.format, r.desc.dimension)),
+                            "a recorded target view the card would refuse: the slot is made a null view"
+                        );
+                    }
+                    // A refused view is made a null one: no resource with a
+                    // null description (a description naming a typeless format
+                    // with the resource is the invalid call again).
+                    let res = res.filter(|_| takes);
                     if i == 0 {
                         let d = s
                             .desc
@@ -1777,9 +3285,9 @@ impl Player {
                             ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
                             ..Default::default()
                         };
-                        let d = if s.described != 0 {
+                        let d = if s.described != 0 && takes {
                             Some(&d as *const _)
-                        } else if res.is_none() {
+                        } else if s.described != 0 || res.is_none() {
                             Some(&null as *const _)
                         } else {
                             None
@@ -1796,14 +3304,25 @@ impl Player {
                             ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
                             ..Default::default()
                         };
-                        let d = if s.described != 0 {
+                        let d = if s.described != 0 && takes {
                             Some(&d as *const _)
-                        } else if res.is_none() {
+                        } else if s.described != 0 || res.is_none() {
                             Some(&null as *const _)
                         } else {
                             None
                         };
                         self.device.CreateDepthStencilView(res, d, at);
+                    }
+                    if self.removed().is_some() {
+                        let desc: String = s.desc.iter().map(|b| format!("{b:02x}")).collect();
+                        bail!(
+                            "the card was lost making the {} view of the target heaps: res {}, described {}, made {}, format {format}, dimension {dimension}, desc {desc}{}",
+                            if i == 0 { "render target" } else { "depth" },
+                            s.res,
+                            s.described,
+                            res.is_some(),
+                            self.lost()
+                        );
                     }
                     self.targets.insert(*s, at);
                     at.ptr += step;
@@ -1811,6 +3330,156 @@ impl Player {
                 self._target_heaps.push(heap);
             }
         }
+        let other_lists: usize = self
+            .frame
+            .events
+            .iter()
+            .map(|e| match e {
+                wire::Event::Other { lists, .. } => lists.len(),
+                wire::Event::Draw { .. } => 0,
+            })
+            .sum();
+        if other_lists > 0 {
+            if self.queue_work {
+                self.note(format!(
+                    "{other_lists} lists of the frame's work on queues other than the drawing one are replayed in its order, serialized ({} sent in this run)",
+                    self.replayed_other
+                ));
+            } else {
+                self.note(format!(
+                    "{other_lists} lists of the frame's work on queues other than the drawing one are left out (VICTORY_REPLAY_QUEUES=0)"
+                ));
+            }
+        }
+        if refused > 0 {
+            self.note(format!(
+                "{refused} recorded views were a format or dimension their resource was not made with: their slots are null views, so what the capture held there is missing"
+            ));
+        }
+        // Named for the next pass's cause (the recorded bytes of a slot can be
+        // of another view than the resource they name), and kept as null views:
+        // a view of the resource with the recorded format fed the shader data
+        // of a format it does not hold (the relaxed-view run: PSNR 1.7 dB).
+        for (n, what) in self.refused_summary(8) {
+            tracing::info!("replay: {n} recorded views the card refuses, {what}");
+        }
+        Ok(())
+    }
+
+    /// The recorded views a replay cannot make as recorded, by what they name,
+    /// for the log: `(count, "<kind> <view format>/<dimension> of resource
+    /// <format>/<dimension>")`, the most first.
+    fn refused_summary(&self, top: usize) -> Vec<(u64, String)> {
+        let mut counts: HashMap<String, u64> = HashMap::new();
+        let mut seen = |s: &Slot| {
+            let Some(object) = self.objects.get(&s.res) else {
+                return;
+            };
+            let Some(resource) = self.frame.resources.get(object.index) else {
+                return;
+            };
+            if s.kind == slot::SAMPLER || s.described == 0 {
+                return;
+            }
+            if view_takes(s, resource, object.va) {
+                return;
+            }
+            let at = |i: usize| i32::from_ne_bytes(s.desc[i..i + 4].try_into().unwrap_or_default());
+            let key = format!(
+                "kind {} format {}/{} of resource {}/{}",
+                s.kind,
+                at(0),
+                at(4),
+                resource.desc.format,
+                resource.desc.dimension
+            );
+            *counts.entry(key).or_default() += 1;
+        };
+        for h in &self.frame.descriptor_heaps {
+            for (_, _, s) in &h.runs {
+                seen(s);
+            }
+        }
+        for submit in &self.frame.submits {
+            for (_, _, s) in &submit.views {
+                seen(s);
+            }
+        }
+        let mut all: Vec<(u64, String)> = counts.into_iter().map(|(k, n)| (n, k)).collect();
+        all.sort_by(|a, b| b.0.cmp(&a.0));
+        all.truncate(top);
+        all
+    }
+
+    /// The CPU handle of a slot of a heap this play made.
+    fn heap_slot(&self, heap: u32, i: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let (versions, step) = self.descriptors.get(&heap)?;
+        let v = versions.first()?;
+        // SAFETY: a heap this play made.
+        let start = unsafe { v.heap.GetCPUDescriptorHandleForHeapStart() };
+        Some(D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: start.ptr + i as usize * *step as usize,
+        })
+    }
+
+    /// Whether a recorded heap is one of samplers (its views are made as
+    /// sampler views).
+    fn heap_is_sampler(&self, heap: u32) -> bool {
+        self.frame.descriptor_heaps.iter().any(|h| {
+            h.id == heap && h.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0
+        })
+    }
+
+    /// Writes a submission's recorded descriptor slot writes into the one copy
+    /// of each heap they name (`VICTORY_REPLAY_HEAP_PATCH`): called after the
+    /// card is done with every list that came before (they may have seen the
+    /// old views, and a shader-visible heap is not written while in use) and
+    /// before this submission's lists run.
+    fn patch_views(&mut self, submit: usize, patches: &[(u32, u32, Slot)]) -> Result<()> {
+        let mut done = 0u64;
+        let mut heaps: HashSet<u32> = HashSet::new();
+        for (heap, i, s) in patches {
+            let Some(at) = self.heap_slot(*heap, *i) else {
+                continue;
+            };
+            let sampler = self.heap_is_sampler(*heap);
+            // SAFETY: a slot of a heap this play made, of the view's type.
+            let _ = unsafe { self.view(*heap, *i, s, at, sampler) }?;
+            done += 1;
+            heaps.insert(*heap);
+        }
+        self.patched += done;
+        if done > 0 {
+            tracing::info!(
+                "replay: {done} descriptor slots patched in before submission {submit} (heaps {heaps:?})"
+            );
+        }
+        Ok(())
+    }
+
+    /// Puts back what the slots the frame patched held at its start, so the
+    /// next loop starts from the frame's own heaps.
+    fn restore_views(&mut self) -> Result<()> {
+        if self.heap_initial.is_empty() {
+            return Ok(());
+        }
+        let initial: Vec<((u32, u32), Slot)> = self
+            .heap_initial
+            .iter()
+            .map(|(key, slot)| (*key, *slot))
+            .collect();
+        for ((heap, i), s) in initial {
+            let Some(at) = self.heap_slot(heap, i) else {
+                continue;
+            };
+            let sampler = self.heap_is_sampler(heap);
+            // SAFETY: a slot of a heap this play made, of the view's type.
+            let _ = unsafe { self.view(heap, i, &s, at, sampler) }?;
+        }
+        tracing::info!(
+            "replay: {} descriptor slots put back to the frame's start for the next loop",
+            self.heap_initial.len()
+        );
         Ok(())
     }
 
@@ -2458,6 +4127,9 @@ impl Player {
         if self.fresh {
             return Ok(());
         }
+        // The heaps were patched during the last loop: back to the frame's
+        // own views before it runs again.
+        self.restore_views()?;
         let restored: HashMap<u32, &ID3D12Resource> = if contents {
             self.masters.iter().map(|(id, m)| (*id, m)).collect()
         } else {
@@ -2980,45 +4652,82 @@ impl Player {
         )?;
         let mut next = 0u32;
         let mut steps = Vec::new();
+        let mut place = 0usize;
+        let mut put_ahead = 0usize;
         for (i, lists) in submits.iter().enumerate() {
             let parts = self.delta_parts.get(i).filter(|p| !p.is_empty());
-            let delta = match (parts, &self.deltas) {
-                (Some(parts), Some(from)) => {
-                    let open = self.open(&heap, &mut next)?;
-                    // SAFETY: an open list; live buffers.
-                    unsafe {
-                        let mut seen = HashSet::new();
-                        let mut after = Vec::new();
-                        let mut merges = Vec::new();
-                        for (d, at) in parts {
-                            let Some(ob) = self.objects.get(&d.res) else {
-                                continue;
-                            };
-                            if self.merging && self.card_writes.contains(&d.res) {
-                                merges.push((d.res, d.at, *at, d.len));
-                                continue;
+            // The arguments this submission's indirect commands read: the
+            // bytes its next boundary brings are put in before it (see
+            // [`args_put_ahead`]), as a replay may not reproduce the write.
+            let ahead: Vec<(u32, u64, u64, u64)> = match (&self.deltas, self.delta_parts.get(i + 1)) {
+                (Some(_), Some(next_parts)) => {
+                    let mut args = Vec::new();
+                    for cmds in lists {
+                        for c in cmds {
+                            // Only where the frame's card writes: an argument
+                            // buffer the CPU writes between submissions is
+                            // already right from this submission's copies.
+                            if let Some(a) = indirect_arguments(&self.frame.signatures, c)
+                                && self.card_writes.contains(&a.0)
+                            {
+                                args.push(a);
                             }
-                            open.1.CopyBufferRegion(&ob.res, d.at, from, *at, d.len);
-                            if seen.insert(d.res) {
-                                // Back to the common state by itself, for
-                                // lists in the same submission.
-                                after.push(gpu::transition(&ob.res, ALL, COPY_DEST, COMMON));
-                            }
-                        }
-                        barriers(&open.1, &after);
-                        if !merges.is_empty() {
-                            self.wait_for_all(&open.1);
-                            self.merge_all(&open.1, from.GetGPUVirtualAddress(), &merges);
-                            self.wait_for_all(&open.1);
                         }
                     }
-                    Some(self.close(open, &heap, &mut next, Vec::new())?)
+                    args_put_ahead(&args, next_parts, parts.map_or(&[], Vec::as_slice))
+                }
+                _ => Vec::new(),
+            };
+            put_ahead += ahead.len();
+            let delta = match &self.deltas {
+                Some(from) if parts.is_some() || !ahead.is_empty() => {
+                let open = self.open(&heap, &mut next)?;
+                // SAFETY: an open list; live buffers.
+                unsafe {
+                    let mut seen = HashSet::new();
+                    let mut after = Vec::new();
+                    let mut merges = Vec::new();
+                    for (d, at) in parts.into_iter().flatten() {
+                        let Some(ob) = self.objects.get(&d.res) else {
+                            continue;
+                        };
+                        if self.merging && self.card_writes.contains(&d.res) {
+                            merges.push((d.res, d.at, *at, d.len));
+                            continue;
+                        }
+                        open.1.CopyBufferRegion(&ob.res, d.at, from, *at, d.len);
+                        if seen.insert(d.res) {
+                            // Back to the common state by itself, for lists
+                            // in the same submission.
+                            after.push(gpu::transition(&ob.res, ALL, COPY_DEST, COMMON));
+                        }
+                    }
+                    for (res, at, len, from_at) in &ahead {
+                        let Some(ob) = self.objects.get(res) else {
+                            continue;
+                        };
+                        open.1.CopyBufferRegion(&ob.res, *at, from, *from_at, *len);
+                        if seen.insert(*res) {
+                            after.push(gpu::transition(&ob.res, ALL, COPY_DEST, COMMON));
+                        }
+                    }
+                    barriers(&open.1, &after);
+                    if !merges.is_empty() {
+                        self.wait_for_all(&open.1);
+                        self.merge_all(&open.1, from.GetGPUVirtualAddress(), &merges);
+                        self.wait_for_all(&open.1);
+                    }
+                }
+                Some(self.close(open, &heap, &mut next, Vec::new())?)
                 }
                 _ => None,
             };
             let mut built = Vec::new();
             for cmds in lists {
                 let open = self.open(&heap, &mut next)?;
+                if o.trace_list == Some(place as u32) {
+                    self.trace_commands(place, cmds);
+                }
                 let stamps = self.translate(
                     &open.1,
                     cmds,
@@ -3027,8 +4736,14 @@ impl Player {
                     o.wait_all,
                 );
                 built.push(self.close(open, &heap, &mut next, stamps)?);
+                place += 1;
             }
             steps.push((delta, built));
+        }
+        if put_ahead > 0 {
+            tracing::info!(
+                "replay: {put_ahead} copies of indirect arguments from the submission's next boundary are put in before it runs"
+            );
         }
         // Between submissions that are sent as one: everything waits. A list
         // each: one cannot stand twice in a submission.
@@ -3060,7 +4775,55 @@ impl Player {
             }
             open
         };
+        // The frame's work for queues other than the drawing one: its lists
+        // again, on command lists of the kind they were recorded as, to be
+        // sent (serialized) in the frame's order.
+        let mut others = Vec::new();
+        if o.queues {
+            for (before, numbers, queue) in events_by_step(&self.frame.events, submits.len()) {
+                if !self.others.contains_key(&queue) {
+                    continue;
+                }
+                for number in numbers {
+                    let Some(list) = self.frame.lists.get(number as usize) else {
+                        continue;
+                    };
+                    let Some(commands) = self.commands.get(number as usize) else {
+                        continue;
+                    };
+                    let Some(kind) = queue_list_type(list.kind) else {
+                        continue;
+                    };
+                    let (allocator, list_obj) = self.plain_list_kind(kind)?;
+                    let stamps = self.translate(
+                        &list_obj,
+                        commands,
+                        before.min(submits.len().saturating_sub(1)),
+                        None,
+                        o.wait_all,
+                    );
+                    // SAFETY: an open list of its recorded kind.
+                    unsafe {
+                        list_obj.Close().context(
+                            "a list of the frame's other work could not be recorded again",
+                        )?;
+                    }
+                    others.push((
+                        before,
+                        queue,
+                        Built {
+                            _allocator: allocator,
+                            list: list_obj,
+                            first: 0,
+                            last: 0,
+                            stamps,
+                        },
+                    ));
+                }
+            }
+        }
         Ok(Sends {
+            others,
             steps,
             joints,
             resolve,
@@ -3108,17 +4871,19 @@ impl Player {
     }
 
     fn plain_list(&self) -> Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+        self.plain_list_kind(D3D12_COMMAND_LIST_TYPE_DIRECT)
+    }
+
+    /// A list of `kind` (the frame's work on a queue other than the drawing
+    /// one: a compute list is sent to a compute queue).
+    fn plain_list_kind(
+        &self,
+        kind: D3D12_COMMAND_LIST_TYPE,
+    ) -> Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
         // SAFETY: plain creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
+            let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
+            let list = self.device.CreateCommandList(0, kind, &allocator, None)?;
             Ok((allocator, list))
         }
     }
@@ -3541,7 +5306,7 @@ impl Player {
                     param,
                     va,
                 } => {
-                    let va = self.va(va);
+                    let va = self.root_view_address(va);
                     match (*kind, *graphics) {
                         (slot::CBV, true) => l.SetGraphicsRootConstantBufferView(*param, va),
                         (slot::CBV, false) => l.SetComputeRootConstantBufferView(*param, va),
@@ -3866,6 +5631,11 @@ impl Player {
         let mut submissions: Vec<Vec<Option<ID3D12CommandList>>> = Vec::new();
         // What each list sent is, for `--wait-lists`.
         let mut names: Vec<String> = Vec::new();
+        // What each submission patches into the heaps before it runs (one
+        // copy of each heap, VICTORY_REPLAY_HEAP_PATCH).
+        let mut patches_at: Vec<Vec<(u32, u32, Slot)>> = Vec::new();
+        // The drawing submission each sent submission is of.
+        let mut step_of: Vec<usize> = Vec::new();
         let mut place = 0;
         // With `join_quiet`: whether the last submission may take the next
         // one's lists (it is the title's, not copies of ours), and the joints
@@ -3874,13 +5644,19 @@ impl Player {
         for (i, (delta, lists)) in s.steps.iter().enumerate() {
             if let Some(d) = delta {
                 submissions.push(vec![cast(&d.list)?]);
+                patches_at.push(Vec::new());
+                step_of.push(i);
                 names.push(format!("the copies before submission {i}"));
                 open = false;
             }
             if lists.is_empty() {
                 continue;
             }
-            let joins = o.join_quiet && open && !submissions.is_empty() && joint < s.joints.len();
+            let joins = o.join_quiet
+                && !self.heap_patch
+                && open
+                && !submissions.is_empty()
+                && joint < s.joints.len();
             let mut all = Vec::new();
             if joins {
                 all.push(cast(&s.joints[joint].1)?);
@@ -3892,13 +5668,37 @@ impl Player {
                 names.push(format!("list {place} (submission {i})"));
                 place += 1;
             }
+            let step_patches = if self.heap_patch {
+                self.heap_patches.get(i).cloned().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             match submissions.last_mut() {
-                Some(last) if joins => last.extend(all),
-                _ => submissions.push(all),
+                Some(last) if joins => {
+                    last.extend(all);
+                    if let Some(p) = patches_at.last_mut() {
+                        p.extend(step_patches);
+                    }
+                }
+                _ => {
+                    submissions.push(all);
+                    patches_at.push(step_patches);
+                    step_of.push(i);
+                }
             }
             open = true;
         }
-        if o.join_parts > 0 {
+        if self.heap_patch && (o.join_parts > 0 || o.one_submit) {
+            tracing::warn!(
+                "the submissions are kept separate: patched descriptor heaps need the card waited for between them (--one-submit/--join-parts are not used)"
+            );
+        }
+        if o.queues && (o.join_parts > 0 || o.one_submit || o.join_quiet) {
+            tracing::warn!(
+                "the submissions are kept separate: the frame's other-queue work is sent in its recorded order between them"
+            );
+        }
+        if o.join_parts > 0 && !self.heap_patch && !o.queues {
             // Rebuilt from the steps: per group, each submission's copies and
             // lists, a full wait before all but the first. (The host puts
             // the copies of parts prepared together in front of the first;
@@ -3928,7 +5728,7 @@ impl Player {
                 }
             }
         }
-        if o.one_submit {
+        if o.one_submit && !self.heap_patch && !o.queues {
             let mut all = Vec::new();
             for (i, lists) in submissions.into_iter().enumerate() {
                 if i > 0
@@ -3976,11 +5776,40 @@ impl Player {
             bail!("the debug layer found errors in the lists made, so none was sent: {}", said.join("; "));
         }
         let mut sent = 0;
+        let wait_lists = o.wait_lists || o.trace;
         // SAFETY: closed lists whose last run has finished.
         unsafe {
-            for all in &submissions {
-                if !o.wait_lists {
+            let others = s.others.as_slice();
+            let mut next_other = 0usize;
+            for (sub, all) in submissions.iter().enumerate() {
+                let step = step_of.get(sub).copied().unwrap_or(0);
+                while next_other < others.len() && others[next_other].0 <= step {
+                    let (before, queue, built) = &others[next_other];
+                    self.run_other(*before, *queue, built)?;
+                    next_other += 1;
+                }
+                let patches = patches_at.get(sub).map_or(&[][..], Vec::as_slice);
+                if !patches.is_empty() {
+                    // Every list sent before may have seen the old views: the
+                    // card is done with them before the new ones are written
+                    // (a shader-visible heap is not written while in use).
+                    if let Err(e) = self.worker.idle() {
+                        return Err(anyhow!(e).context(format!(
+                            "the card was lost before patching the views in for submission {sub}{}",
+                            self.lost()
+                        )));
+                    }
+                    self.patch_views(sub, patches)?;
+                }
+                if !wait_lists {
+                    if o.trace {
+                        tracing::info!(
+                            "replay: sending submission {sent}: {} lists",
+                            all.len()
+                        );
+                    }
                     self.worker.queue.ExecuteCommandLists(all);
+                    sent += 1;
                     if o.pace > 0.0 {
                         let until = Instant::now() + std::time::Duration::from_secs_f64(o.pace / 1e3);
                         while Instant::now() < until {
@@ -3990,6 +5819,12 @@ impl Player {
                     continue;
                 }
                 for l in all {
+                    if o.trace {
+                        tracing::info!(
+                            "replay: sending {}",
+                            names.get(sent).map_or("a list", String::as_str)
+                        );
+                    }
                     self.worker.queue.ExecuteCommandLists(std::slice::from_ref(l));
                     if let Err(e) = self.worker.idle() {
                         return Err(anyhow!(e).context(format!("the card was lost in {}{}", names.get(sent).map_or("a list", String::as_str), self.lost())));
@@ -4001,6 +5836,14 @@ impl Player {
                     }
                     sent += 1;
                 }
+            }
+            while next_other < others.len() {
+                let (before, queue, built) = &others[next_other];
+                self.run_other(*before, *queue, built)?;
+                next_other += 1;
+            }
+            if o.trace {
+                tracing::info!("replay: every submission sent; waiting for the card");
             }
             self.worker
                 .queue
@@ -4017,6 +5860,57 @@ impl Player {
         }
         // SAFETY: the mapping of `count` resolved timestamps.
         Ok(unsafe { std::slice::from_raw_parts(s.data as *const u64, s.count as usize) }.to_vec())
+    }
+
+    /// Sends a list of the frame's work on a queue other than the drawing
+    /// one: the queues are serialized to it (the card is done with the
+    /// drawing queue's work before it, and with it before the drawing queue's
+    /// next), which is the frame's order, deterministically.
+    fn run_other(&mut self, before: usize, id: u32, built: &Built) -> Result<()> {
+        let Some(queue) = self.others.get(&id) else {
+            return Ok(());
+        };
+        if let Err(e) = self.worker.idle() {
+            return Err(anyhow!(e).context(format!(
+                "the card was lost before the work of queue {id} sent before submission {before}{}",
+                self.lost()
+            )));
+        }
+        // SAFETY: a closed list whose last run has finished.
+        unsafe {
+            queue.ExecuteCommandLists(&[Some(built.list.cast::<ID3D12CommandList>()?)]);
+        }
+        let fence = match &self.other_fence {
+            Some(fence) => fence.clone(),
+            None => {
+                // SAFETY: plain creation.
+                let fence: ID3D12Fence =
+                    unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
+                self.other_fence = Some(fence.clone());
+                fence
+            }
+        };
+        self.other_wait += 1;
+        let value = self.other_wait;
+        // SAFETY: live objects.
+        unsafe { queue.Signal(&fence, value)? };
+        let began = Instant::now();
+        // SAFETY: a live fence.
+        while unsafe { fence.GetCompletedValue() } < value {
+            if self.removed().is_some() {
+                bail!(
+                    "the card was lost on queue {id} (a list sent before submission {before}){}",
+                    self.lost()
+                );
+            }
+            if began.elapsed() > std::time::Duration::from_secs(120) {
+                bail!("queue {id} did not finish its list sent before submission {before}");
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        self.replayed_other += 1;
+        tracing::debug!("replay: a list of queue {id} sent before submission {before} is done");
+        Ok(())
     }
 
     /// Runs the frame as the options say.
@@ -4103,6 +5997,12 @@ impl Player {
 
     /// The report after the last run.
     fn finish(&mut self, o: &Options, (built, mut report): (Sends, Report), stamps: &[Vec<u64>]) -> Result<Report> {
+        if self.patched > 0 {
+            report.notes.push(format!(
+                "{} descriptor slot writes were patched into the heaps before their submissions (VICTORY_REPLAY_HEAP_PATCH=0: a copy per version)",
+                self.patched
+            ));
+        }
         if o.detailed {
             self.detail(&built, stamps, o, &mut report);
         }
@@ -4357,6 +6257,9 @@ impl Player {
 
 /// Everything to send for a frame.
 struct Sends {
+    /// The frame's work for queues other than the drawing one: before
+    /// which drawing submission, its queue, and its list.
+    others: Vec<(usize, u32, Built)>,
     /// For each submission: the copies of what the CPU wrote, its lists.
     steps: Vec<(Option<Built>, Vec<Built>)>,
     joints: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
@@ -4593,6 +6496,165 @@ fn read_at(file: &File, mut to: &mut [u8], mut at: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The address a root view is set to: `mapped` where the capture's buffer is,
+/// else `zeros` (a root view of address 0 makes the card read address 0 and
+/// stop: the saved capture's `victory: argument clamp` dispatch did).
+fn root_address(mapped: u64, zeros: Option<u64>) -> u64 {
+    if mapped != 0 { mapped } else { zeros.unwrap_or(0) }
+}
+
+/// Where the bytes recorded behind a root view's address are in the replay, if
+/// the capture has them: their buffer's address and the offset in it.
+fn recorded_address(memory: &[RecordedMemory], address: u64) -> Option<u64> {
+    memory
+        .iter()
+        .find_map(|m| offset_in(m.va, m.gpu, m.span, address))
+}
+
+/// Where a root view of buffer `res` at `offset` is set, if the capture took
+/// its memory: the address in the replay of the bytes recorded behind it, or
+/// 0 for a zeros marker (the capture could not take that memory: the replay
+/// must not bind whatever its buffer holds). `None`: nothing was recorded for
+/// that view.
+fn root_memory_at(root_memory: &HashMap<(u32, u64), RootBytes>, res: u32, offset: u64) -> Option<u64> {
+    root_memory
+        .get(&(res, offset))
+        .map(|bytes| if bytes.zeros { 0 } else { bytes.gpu })
+}
+
+/// The arguments an indirect command reads from a buffer: `(buffer, at,
+/// bytes)`, as many of its signature's arguments as it may run (`most`).
+fn indirect_arguments(signatures: &[wire::Signature], command: &Cmd) -> Option<(u32, u64, u64)> {
+    let Cmd::Indirect {
+        signature,
+        most,
+        args,
+        at,
+        ..
+    } = command
+    else {
+        return None;
+    };
+    let stride = signatures.iter().find(|s| s.id == *signature)?.stride;
+    let bytes = u64::from((*most).min(1024)).saturating_mul(u64::from(stride));
+    (bytes > 0).then_some((*args, *at, bytes))
+}
+
+/// The copies that put the bytes a submission's next boundary holds into the
+/// memory its indirect commands read: `(buffer, at, len, from)`, where `from`
+/// is the byte in the replayed `deltas.bin` buffer. The frame's own compute
+/// passes write an indirect command's arguments during the submission that
+/// reads them; a replay may not reproduce that write (the frame's descriptor
+/// heaps may not all be replayed, and those writes go through them), so the
+/// capture's own bytes — what the CPU saw at the next boundary, after the
+/// writes — are put in before the submission runs. Nothing else of the next
+/// boundary's state is put in early, and a range the submission's own copies
+/// of what the CPU wrote already hold is not taken from the next boundary
+/// (that would be a later write, not this submission's arguments).
+fn args_put_ahead(
+    args: &[(u32, u64, u64)],
+    next: &[(wire::Delta, u64)],
+    before: &[(wire::Delta, u64)],
+) -> Vec<(u32, u64, u64, u64)> {
+    let covered = |res: u32, at: u64, bytes: u64| {
+        before.iter().any(|(d, _)| {
+            d.res == res && at < d.at + d.len && d.at < at + bytes
+        })
+    };
+    let mut out = Vec::new();
+    for &(res, at, bytes) in args {
+        for (d, from) in next {
+            if d.res != res {
+                continue;
+            }
+            let lo = at.max(d.at);
+            let hi = (at + bytes).min(d.at + d.len);
+            if lo < hi && !covered(res, lo, hi - lo) {
+                out.push((res, lo, hi - lo, from + (lo - d.at)));
+            }
+        }
+    }
+    out
+}
+
+/// The slot a heap held at `i` at the frame's start, from the recorded runs
+/// (a run is `(first, count, slot)`: every slot of it holds `slot`).
+fn slot_at(runs: &HashMap<u32, Vec<(u32, u32, wire::Slot)>>, heap: u32, i: u32) -> wire::Slot {
+    let Some(runs) = runs.get(&heap) else {
+        return wire::Slot::EMPTY;
+    };
+    let k = runs.partition_point(|run| run.0 <= i);
+    match k.checked_sub(1).and_then(|k| runs.get(k)) {
+        Some((first, n, s)) if i - first < *n => *s,
+        _ => wire::Slot::EMPTY,
+    }
+}
+
+/// What each submission writes into the heaps, against what the frame's heaps
+/// held before it: the writes that change a slot (in order), and the value
+/// each changed slot had at the frame's start. A replay applies a submission's
+/// writes before it runs, with the card waited for in between, so one copy of
+/// each heap is enough: no version of a heap is a whole heap copy again.
+fn heap_writes(
+    runs: &HashMap<u32, Vec<(u32, u32, wire::Slot)>>,
+    submits: &[Vec<(u32, u32, wire::Slot)>],
+) -> (
+    HashMap<(u32, u32), wire::Slot>,
+    Vec<Vec<(u32, u32, wire::Slot)>>,
+) {
+    let mut now: HashMap<(u32, u32), wire::Slot> = HashMap::new();
+    let mut initial: HashMap<(u32, u32), wire::Slot> = HashMap::new();
+    let mut patches = Vec::with_capacity(submits.len());
+    for views in submits {
+        let mut list = Vec::new();
+        for (heap, i, s) in views {
+            if now.get(&(*heap, *i)) == Some(s) {
+                continue;
+            }
+            initial
+                .entry((*heap, *i))
+                .or_insert_with(|| slot_at(runs, *heap, *i));
+            now.insert((*heap, *i), *s);
+            list.push((*heap, *i, *s));
+        }
+        patches.push(list);
+    }
+    (initial, patches)
+}
+
+/// Whether a root view of the buffer `key` (resource and offset) is an
+/// unordered-access one: its memory has to be in the card's, which shaders
+/// may write (upload memory they may not). Otherwise the PC's memory does,
+/// as the capture recorded it.
+fn key_is_uav(commands: &[Vec<Cmd>], key: (u32, u64)) -> bool {
+    commands.iter().flatten().any(|c| {
+        matches!(
+            c,
+            Cmd::RootView {
+                kind: slot::UAV,
+                va: Va::At { res, offset },
+                ..
+            } if (*res, *offset) == key
+        )
+    })
+}
+
+/// The address in the replay of `address`, if it lies in recorded memory of
+/// `span` bytes taken at `va` and put at `gpu`.
+fn offset_in(va: u64, gpu: u64, span: u64, address: u64) -> Option<u64> {
+    address
+        .checked_sub(va)
+        .filter(|&at| at < span)
+        .map(|at| gpu + at)
+}
+
+/// Whether `VICTORY_REPLAY_WARP` asks for the software adapter (`1`: yes; off
+/// otherwise). WARP is the CPU's D3D12: a frame that removed the card cannot
+/// take the display with it.
+fn warp_from(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
 fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12Device, Option<ID3D12InfoQueue>)> {
     // SAFETY: plain creation and queries.
     unsafe {
@@ -4620,18 +6682,38 @@ fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12D
             }
         }
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+        // `VICTORY_REPLAY_WARP=1`: WARP, D3D12 made in software on the CPU. A
+        // frame of the saved capture removed the card (a root view of memory
+        // the capture has no buffer for, `root_address`), and with it the
+        // display: a software device cannot take the display with it. WARP may
+        // not have the capture's mesh shaders: `make_pipelines` refuses those
+        // and says so.
+        let warp = warp_from(std::env::var_os("VICTORY_REPLAY_WARP").as_deref());
         let mut adapter = None;
-        for i in 0.. {
-            let Ok(a) = factory.EnumAdapters1(i) else {
-                break;
-            };
-            let d = a.GetDesc1()?;
-            if (d.VendorId, d.DeviceId) == (frame.vendor, frame.device) {
-                adapter = Some(a);
-                break;
+        let mut chosen = "the default adapter";
+        if warp {
+            match factory.EnumWarpAdapter::<IDXGIAdapter1>() {
+                Ok(a) => {
+                    adapter = Some(a);
+                    chosen = "WARP (VICTORY_REPLAY_WARP=1)";
+                }
+                Err(e) => tracing::warn!("no WARP adapter: {e}; the recorded adapter is used"),
             }
         }
         if adapter.is_none() {
+            for i in 0.. {
+                let Ok(a) = factory.EnumAdapters1(i) else {
+                    break;
+                };
+                let d = a.GetDesc1()?;
+                if (d.VendorId, d.DeviceId) == (frame.vendor, frame.device) {
+                    adapter = Some(a);
+                    chosen = "the recorded adapter";
+                    break;
+                }
+            }
+        }
+        if !warp && adapter.is_none() {
             tracing::warn!(
                 "the adapter recorded on ({}) is not here: the default one is used",
                 frame.adapter
@@ -4643,6 +6725,8 @@ fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12D
             None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
         }
         let device = device.context("no device")?;
+        let (name, vendor, number) = gpu::adapter(&device);
+        tracing::info!(adapter = %name, vendor, device = number, chosen, "replay: the device made");
         let info = device.cast::<ID3D12InfoQueue>().ok();
         Ok((device, info))
     }
@@ -4753,5 +6837,482 @@ mod tests {
             ..Default::default()
         };
         assert!(o.edited() && !o.plain().edited() && o.plain().buffers == Buffers::Card);
+        // (The views the card takes, below.)
+    }
+
+    /// A resource as the replay makes it (tests): `dimension` 1 buffer,
+    /// 3 Texture2D, 4 Texture3D; `format` 0 for a buffer made without one.
+    fn resource(
+        dimension: i32,
+        format: i32,
+        mips: u16,
+        depth: u16,
+        samples: u32,
+        flags: i32,
+    ) -> wire::Resource {
+        wire::Resource {
+            id: 278,
+            place: wire::Place::BackBuffer {},
+            desc: wire::Desc {
+                dimension,
+                alignment: 0,
+                width: 64,
+                height: 64,
+                depth,
+                mips,
+                format,
+                samples: [samples, 0],
+                layout: 0,
+                flags,
+            },
+            made_in: 0,
+            clear: None,
+            state: Vec::new(),
+            idle: false,
+            late: false,
+            name: "resource".to_owned(),
+        }
+    }
+
+    /// A slot holding a described view (tests): `fields` are the description's
+    /// dwords, at their offsets in it.
+    fn view(kind: u8, res: u32, fields: &[(usize, i32)]) -> Slot {
+        let mut desc = [0u8; 52];
+        for &(at, value) in fields {
+            desc[at..at + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        Slot {
+            kind,
+            described: 1,
+            pad: 0,
+            res,
+            counter: NONE,
+            desc,
+        }
+    }
+
+    /// A shader-resource view: format, view dimension, component mapping.
+    fn srv(res: u32, format: i32, dimension: i32) -> Slot {
+        view(slot::SRV, res, &[(0, format), (4, dimension), (8, 0x1688)])
+    }
+
+    #[test]
+    fn format_families_and_depth_pairs_are_what_a_view_may_name() {
+        assert!(format_fits(42, 42), "the same typed format");
+        assert!(format_fits(28, 27), "R8G8B8A8_UNORM of R8G8B8A8_TYPELESS");
+        assert!(format_fits(41, 39), "R32_FLOAT of R32_TYPELESS");
+        assert!(format_fits(41, 40), "R32_FLOAT of D32_FLOAT");
+        assert!(format_fits(46, 45), "R24_UNORM_X8_TYPELESS of D24_UNORM_S8_UINT");
+        assert!(!format_fits(67, 42), "R9G9B9E5 of R32_UINT");
+        assert!(!format_fits(42, 28), "R32_UINT of R8G8B8A8_UNORM");
+        assert!(!format_fits(39, 39), "a typeless view");
+        assert!(!format_fits(0, 0), "no format");
+        assert!(!format_fits(200, 200), "a format that is not one");
+    }
+
+    #[test]
+    fn a_view_of_another_format_than_its_resource_is_not_one_the_card_takes() {
+        // The saved 6 GB capture (2026-12-08): heap 172 slot 64, an SRV whose
+        // bytes name R9G9B9E5_SHAREDEXP (67) TEXTURE2D over resource 278, a
+        // texture of R32_UINT: `CreateShaderResourceView` is an invalid call
+        // there and removed the device. (The recorder's slot bytes were of
+        // another view than the resource the slot names.)
+        let s = srv(278, 67, 4);
+        assert!(!view_takes(&s, &resource(3, 42, 1, 1, 1, 0), 0));
+        // The same view over a texture of that format, and a typeless one,
+        // are views the card takes.
+        assert!(view_takes(&s, &resource(3, 67, 1, 1, 1, 0), 0));
+        let r32 = srv(278, 41, 4);
+        assert!(view_takes(&r32, &resource(3, 39, 1, 1, 1, 0), 0), "R32_TYPELESS");
+        // A texture view of a buffer, and a buffer view of a texture.
+        assert!(!view_takes(&srv(278, 42, 4), &resource(1, 42, 1, 1, 1, 0), 0));
+        assert!(!view_takes(&srv(278, 42, 1), &resource(3, 42, 1, 1, 1, 0), 0));
+    }
+
+    #[test]
+    fn buffer_views_follow_the_buffers_format() {
+        // A structured view (no format) needs a buffer made without one.
+        let structured = srv(5, 0, 1);
+        assert!(view_takes(&structured, &resource(1, 0, 1, 1, 1, 0), 0));
+        assert!(!view_takes(&structured, &resource(1, 42, 1, 1, 1, 0), 0));
+        // A typed view of a buffer made without a format, and of one of that
+        // format; not of one of another.
+        let typed = srv(5, 42, 1);
+        assert!(view_takes(&typed, &resource(1, 0, 1, 1, 1, 0), 0));
+        assert!(view_takes(&typed, &resource(1, 42, 1, 1, 1, 0), 0));
+        assert!(!view_takes(&typed, &resource(1, 28, 1, 1, 1, 0), 0));
+    }
+
+    #[test]
+    fn views_of_more_mips_or_slices_than_the_resource_has_are_not_taken() {
+        // The mip a texture2D view starts at, and its levels.
+        let at_mip = |mip: i32, levels: i32| {
+            view(
+                slot::SRV,
+                5,
+                &[(0, 42), (4, 4), (8, 0x1688), (16, mip), (20, levels)],
+            )
+        };
+        assert!(view_takes(&at_mip(0, 1), &resource(3, 42, 1, 1, 1, 0), 0));
+        assert!(!view_takes(&at_mip(0, 4), &resource(3, 42, 1, 1, 1, 0), 0), "more levels");
+        assert!(!view_takes(&at_mip(1, 1), &resource(3, 42, 1, 1, 1, 0), 0), "a mip it has not");
+        assert!(view_takes(&at_mip(2, 2), &resource(3, 42, 4, 1, 1, 0), 0));
+        // The slice a texture2D array view starts at, and its size.
+        let array = |first: i32, size: i32| {
+            view(
+                slot::SRV,
+                5,
+                &[(0, 42), (4, 5), (8, 0x1688), (16, 0), (20, 1), (24, first), (28, size)],
+            )
+        };
+        assert!(view_takes(&array(0, 2), &resource(3, 42, 1, 2, 1, 0), 0));
+        assert!(!view_takes(&array(0, 2), &resource(3, 42, 1, 1, 1, 0), 0), "more slices");
+        assert!(!view_takes(&array(1, 2), &resource(3, 42, 1, 2, 1, 0), 0), "past the last");
+    }
+
+    #[test]
+    fn a_constant_buffer_view_needs_a_buffer_and_256_byte_steps() {
+        // (Offset in the buffer, size): both in 256-byte steps.
+        let cbv = |offset: i32, size: i32| view(slot::CBV, 5, &[(0, offset), (8, size)]);
+        assert!(view_takes(&cbv(0, 256), &resource(1, 0, 1, 1, 1, 0), 0));
+        assert!(!view_takes(&cbv(8, 256), &resource(1, 0, 1, 1, 1, 0), 0), "unaligned");
+        assert!(!view_takes(&cbv(0, 128), &resource(1, 0, 1, 1, 1, 0), 0), "odd size");
+        assert!(!view_takes(&cbv(0, 256), &resource(3, 28, 1, 1, 1, 0), 0), "a texture");
+    }
+
+    #[test]
+    fn target_views_follow_the_resources_flags_and_format() {
+        let allow_rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as i32;
+        let allow_ds = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as i32;
+        let rtv = view(slot::RTV, 5, &[(0, 28), (4, 3)]);
+        assert!(target_takes(false, &rtv, &resource(3, 28, 1, 1, 1, allow_rt)));
+        assert!(!target_takes(false, &rtv, &resource(3, 28, 1, 1, 1, 0)), "no flag");
+        assert!(!target_takes(false, &rtv, &resource(3, 42, 1, 1, 1, allow_rt)), "another format");
+        assert!(!target_takes(true, &rtv, &resource(3, 28, 1, 1, 1, allow_ds)), "a depth view");
+        let dsv = view(slot::DSV, 5, &[(0, 40), (4, 3)]);
+        assert!(target_takes(true, &dsv, &resource(3, 40, 1, 1, 1, allow_ds)));
+        assert!(!target_takes(true, &dsv, &resource(3, 40, 1, 1, 1, 0)), "no flag");
+        assert!(!target_takes(false, &dsv, &resource(3, 40, 1, 1, 1, allow_rt)));
+    }
+
+    #[test]
+    fn raw_and_structured_buffer_views_are_taken() {
+        // A raw buffer view names R32_TYPELESS (39) and no stride; its buffer
+        // is made without a format.
+        let raw = view(
+            slot::SRV,
+            5,
+            &[(0, 39), (4, 1), (8, 0x1688), (24, 1), (32, D3D12_BUFFER_SRV_FLAG_RAW.0 as i32)],
+        );
+        assert!(view_takes(&raw, &resource(1, 0, 1, 1, 1, 0), 0));
+        assert!(!view_takes(&raw, &resource(1, 42, 1, 1, 1, 0), 0), "a typed buffer");
+        // The same description names no resource: the host layer's own null
+        // raw buffer view (R32_TYPELESS, raw), which a null view does take.
+        assert!(null_desc_takes(&raw));
+        // A structured view (no format) does; so does a typed one.
+        let structured = srv(NONE, 0, 1);
+        assert!(null_desc_takes(&structured));
+        assert!(null_desc_takes(&srv(NONE, 41, 4)));
+        assert!(!null_desc_takes(&srv(NONE, 39, 4)), "a typeless format");
+        assert!(
+            !null_desc_takes(&view(slot::UAV, NONE, &[(0, 42), (4, 9)])),
+            "a dimension no UAV has"
+        );
+        assert!(null_desc_takes(&view(slot::UAV, NONE, &[(0, 42), (4, 1)])));
+    }
+
+    #[test]
+    fn a_root_view_of_unknown_memory_names_the_zeros_buffer() {
+        // Where the capture's buffer is: its address.
+        assert_eq!(root_address(0x1_0000, Some(0x2_0000)), 0x1_0000);
+        // Memory the capture has no buffer for: ours, not address 0 (which
+        // the card reads and stops on).
+        assert_eq!(root_address(0, Some(0x2_0000)), 0x2_0000);
+        // Before the buffer is made (the tests of the plain case): 0.
+        assert_eq!(root_address(0, None), 0);
+    }
+
+    #[test]
+    fn a_root_view_reads_the_recorded_memory_of_its_buffer() {
+        let mut root = HashMap::new();
+        root.insert(
+            (241u32, 0u64),
+            RootBytes {
+                gpu: 0x9000,
+                zeros: false,
+            },
+        );
+        root.insert(
+            (54840u32, 0u64),
+            RootBytes {
+                gpu: 0,
+                zeros: true,
+            },
+        );
+        // The bytes the capture took behind the buffer: where the replay put
+        // them.
+        assert_eq!(root_memory_at(&root, 241, 0), Some(0x9000));
+        // The capture could not take that memory: zeros, never the buffer.
+        assert_eq!(root_memory_at(&root, 54840, 0), Some(0));
+        // Nothing recorded for it (a capture before the root-keyed memory):
+        // the recorded buffer is bound, as before.
+        assert_eq!(root_memory_at(&root, 999, 0), None);
+        assert_eq!(
+            root_memory_at(&HashMap::new(), 241, 0),
+            None,
+            "an old capture has no views.bin"
+        );
+    }
+
+    #[test]
+    fn a_memory_setting_is_named() {
+        assert_eq!(memory_from(None), Memory::Captured);
+        assert_eq!(memory_from(Some(" captured ")), Memory::Captured);
+        assert_eq!(memory_from(Some("zeros")), Memory::Zeros);
+        assert_eq!(memory_from(Some("off")), Memory::Off);
+        assert_eq!(memory_from(Some("0")), Memory::Off);
+        assert_eq!(memory_from(Some("no-address")), Memory::NoAddress);
+    }
+
+    #[test]
+    fn an_unordered_access_root_view_needs_the_card() {
+        let view = |graphics, kind, res, offset| Cmd::RootView {
+            graphics,
+            kind,
+            param: 0,
+            va: Va::At { res, offset },
+        };
+        // The frame's commands, list by list.
+        let mut commands = vec![vec![
+            view(false, slot::SRV, 241, 0),
+            view(true, slot::SRV, 241, 0),
+        ]];
+        // A shader resource view reads: the PC's memory does.
+        assert!(!key_is_uav(&commands, (241, 0)));
+        // An unordered-access one is written: only the card's memory may be.
+        commands[0].push(view(false, slot::UAV, 241, 0));
+        assert!(key_is_uav(&commands, (241, 0)));
+        // Another offset of the same buffer is not this root view's memory.
+        assert!(!key_is_uav(&commands, (241, 8)));
+        assert!(!key_is_uav(&commands, (54719, 0)));
+    }
+
+    #[test]
+    fn an_indirect_command_says_what_it_reads() {
+        let sig = wire::Signature {
+            id: 54707,
+            stride: 12,
+            args: vec![[2, 0, 0, 0]],
+            root: 0,
+        };
+        let c = Cmd::Indirect {
+            signature: 54707,
+            most: 1,
+            args: 239,
+            at: 0x2a40480,
+            count: 0,
+            count_at: 0,
+        };
+        assert_eq!(
+            indirect_arguments(std::slice::from_ref(&sig), &c),
+            Some((239, 0x2a40480, 12))
+        );
+        // An unknown signature says nothing.
+        assert_eq!(indirect_arguments(&[], &c), None);
+        // Not an indirect command at all.
+        assert_eq!(
+            indirect_arguments(&[sig], &Cmd::Dispatch { groups: [1, 1, 1] }),
+            None
+        );
+    }
+
+    #[test]
+    fn the_arguments_of_a_submission_come_from_its_next_boundary() {
+        let d = |res, at, len| wire::Delta {
+            res,
+            at,
+            len,
+            file: 0,
+        };
+        let args = [(239u32, 0x2a40480u64, 12u64)];
+        // What the frame's own compute wrote during the submission is what
+        // the CPU saw at the next boundary: from its copy.
+        let next = [(d(239, 0x2a40000, 0x1000), 0x9000u64)];
+        assert_eq!(
+            args_put_ahead(&args, &next, &[]),
+            vec![(239, 0x2a40480, 12, 0x9000 + 0x480)]
+        );
+        // A range this submission's own copies of what the CPU wrote already
+        // hold is not taken from the next boundary (a later write).
+        let before = [(d(239, 0x2a40400, 0x200), 0u64)];
+        assert!(args_put_ahead(&args, &next, &before).is_empty());
+        // Another buffer is nothing to it.
+        assert!(args_put_ahead(&args, &[(d(241, 0, 0x1000), 0u64)], &[]).is_empty());
+    }
+
+    #[test]
+    fn the_heap_patch_setting_is_named() {
+        assert!(heap_patch_from(None), "patched unless told otherwise");
+        assert!(!heap_patch_from(Some("0")));
+        assert!(!heap_patch_from(Some(" off ")));
+        assert!(!heap_patch_from(Some("no")));
+        assert!(heap_patch_from(Some("1")));
+        assert!(heap_patch_from(Some("on")));
+    }
+
+    #[test]
+    fn the_writes_of_a_submission_are_patched_in_before_it() {
+        let a = view(slot::SRV, 11, &[]);
+        let b = view(slot::SRV, 12, &[]);
+        let c = view(slot::SRV, 13, &[]);
+        let d = view(slot::UAV, 14, &[]);
+        let mut runs: HashMap<u32, Vec<(u32, u32, Slot)>> = HashMap::new();
+        runs.insert(7, vec![(0, 4, Slot::EMPTY)]);
+        let submits = vec![
+            vec![(7, 1, a), (7, 2, b)],
+            Vec::new(),
+            vec![(7, 1, c), (7, 5, d)],
+        ];
+        let (initial, patches) = heap_writes(&runs, &submits);
+        // The slots started as their runs say (a slot of no run: empty).
+        assert_eq!(initial.get(&(7, 1)), Some(&Slot::EMPTY));
+        assert_eq!(initial.get(&(7, 5)), Some(&Slot::EMPTY));
+        // A submission's writes come before it, and nowhere else.
+        assert_eq!(patches[0], vec![(7, 1, a), (7, 2, b)]);
+        assert!(patches[1].is_empty());
+        assert_eq!(patches[2], vec![(7, 1, c), (7, 5, d)]);
+        // Applying them in order: each submission sees the ones before it,
+        // and no later submission's writes.
+        let mut now = initial.clone();
+        let apply = |now: &mut HashMap<(u32, u32), Slot>, list: &[(u32, u32, Slot)]| {
+            for (h, i, s) in list {
+                now.insert((*h, *i), *s);
+            }
+        };
+        apply(&mut now, &patches[0]);
+        assert_eq!(now[&(7, 1)], a);
+        apply(&mut now, &patches[1]);
+        assert_eq!(now[&(7, 1)], a, "nothing changed between the two");
+        apply(&mut now, &patches[2]);
+        assert_eq!(now[&(7, 1)], c, "a later write replaces it");
+        assert_eq!(now[&(7, 5)], d);
+        // Patch-vs-version equivalence: what a copy of the heap per version
+        // would hold after each submission is what the patches in order give.
+        let mut state = initial.clone();
+        let mut after_each: Vec<HashMap<(u32, u32), Slot>> = Vec::new();
+        for list in &patches {
+            for (h, i, s) in list {
+                state.insert((*h, *i), *s);
+            }
+            after_each.push(state.clone());
+        }
+        let mut patched = initial.clone();
+        for (sub, list) in patches.iter().enumerate() {
+            for (h, i, s) in list {
+                patched.insert((*h, *i), *s);
+            }
+            assert_eq!(patched, after_each[sub], "after submission {sub}");
+        }
+        // A write that does not change the slot is not a patch.
+        let same = vec![(7, 1, c), (7, 2, b)];
+        let (initial2, patches2) = heap_writes(
+            &runs,
+            &submits[..1]
+                .iter()
+                .cloned()
+                .chain([same])
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            patches2[1],
+            vec![(7, 1, c)],
+            "the same value again is no write"
+        );
+        assert_eq!(initial2.len(), 2);
+    }
+
+    #[test]
+    fn a_queue_kind_is_mapped() {
+        assert_eq!(queue_list_type(0), Some(D3D12_COMMAND_LIST_TYPE_DIRECT));
+        assert_eq!(queue_list_type(1), Some(D3D12_COMMAND_LIST_TYPE_COMPUTE));
+        assert_eq!(queue_list_type(2), Some(D3D12_COMMAND_LIST_TYPE_COPY));
+        assert_eq!(queue_list_type(3), None, "a bundle queue does not exist");
+        assert_eq!(queue_list_type(9), None);
+    }
+
+    #[test]
+    fn the_queue_setting_is_named() {
+        assert!(queues_from(None), "the other queues are replayed unless told");
+        assert!(!queues_from(Some("0")));
+        assert!(!queues_from(Some(" off ")));
+        assert!(!queues_from(Some("no")));
+        assert!(queues_from(Some("1")));
+    }
+
+    #[test]
+    fn the_work_of_other_queues_is_ordered_around_the_drawing_ones() {
+        let events = vec![
+            wire::Event::Draw { submit: 0 },
+            wire::Event::Other {
+                queue: 1,
+                frame: 0,
+                lists: vec![5, 6],
+            },
+            wire::Event::Draw { submit: 1 },
+            wire::Event::Other {
+                queue: 1,
+                frame: 0,
+                lists: vec![7],
+            },
+            wire::Event::Other {
+                queue: 1,
+                frame: 0,
+                lists: vec![8],
+            },
+        ];
+        assert_eq!(
+            events_by_step(&events, 2),
+            vec![(1, vec![5, 6], 1), (2, vec![7], 1), (2, vec![8], 1)]
+        );
+        let none = vec![wire::Event::Draw { submit: 0 }];
+        assert!(events_by_step(&none, 1).is_empty());
+    }
+
+    #[test]
+    fn a_recorded_view_the_card_refuses_is_not_made_as_recorded() {
+        // The recorded bytes of a slot can be of another view than the
+        // resource they name (seen: R9G9B9E5 over an R32_UINT texture), so a
+        // view of the resource with the recorded format is not made: the run
+        // that did fed the shader data of a format it does not hold (PSNR
+        // 12.6 -> 1.7 dB). Only views the card takes are made.
+        let far = srv(278, 67, 4);
+        assert!(!view_takes(&far, &resource(3, 42, 1, 1, 1, 0), 0));
+        // The same format as the resource, and a typeless one of its family,
+        // are views it takes: those are not refused and stay as recorded.
+        assert!(view_takes(&srv(278, 42, 4), &resource(3, 42, 1, 1, 1, 0), 0));
+        assert!(view_takes(&srv(278, 41, 4), &resource(3, 39, 1, 1, 1, 0), 0));
+    }
+
+    #[test]
+    fn recorded_memory_is_read_at_its_offset() {
+        // The bytes were taken at 0x1000 and lie at 0x9000 of the replay.
+        assert_eq!(offset_in(0x1000, 0x9000, 0x100, 0x1000), Some(0x9000), "its first byte");
+        assert_eq!(offset_in(0x1000, 0x9000, 0x100, 0x1040), Some(0x9040));
+        assert_eq!(offset_in(0x1000, 0x9000, 0x100, 0x10ff), Some(0x90ff), "its last byte");
+        assert_eq!(offset_in(0x1000, 0x9000, 0x100, 0x1100), None, "past their end");
+        assert_eq!(offset_in(0x1000, 0x9000, 0x100, 0xfff), None, "before them");
+        // A capture of an older build has none: the zeros buffer, as before.
+        let none: &[RecordedMemory] = &[];
+        assert_eq!(recorded_address(none, 0x1000), None);
+        assert_eq!(root_address(0, Some(0x2_0000)), 0x2_0000);
+    }
+
+    #[test]
+    fn warp_is_asked_for_one() {
+        assert!(!warp_from(None));
+        assert!(!warp_from(Some(OsStr::new(""))));
+        assert!(!warp_from(Some(OsStr::new("0"))));
+        assert!(!warp_from(Some(OsStr::new("true"))));
+        assert!(warp_from(Some(OsStr::new("1"))));
     }
 }
