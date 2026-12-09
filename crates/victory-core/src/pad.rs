@@ -336,6 +336,173 @@ pub fn letter_in_layout(letter: u8, scan_to_vk: impl Fn(u32) -> u32) -> u8 {
     }
 }
 
+/// How hard a DualSense's adaptive triggers push back (the F1 menu's Trigger
+/// strength, `VICTORY_DS_TRIGGER_STRENGTH`; after gamingwithhomie/larp
+/// 018661f): a level from 0 (no effects, the triggers free) to 8, where 3 is
+/// the title's own effects and each level is the title's strength times
+/// level / 3. The pad has eight resistance steps and the title's effects sit
+/// at two or three of them (a pistol's R2 at 3), so the title's most common
+/// strength goes one pad step per level, 1 to 8. The overlay sets it, the
+/// pad's writer reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TriggerStrength(u8);
+
+impl Default for TriggerStrength {
+    fn default() -> Self {
+        Self::GAME
+    }
+}
+
+impl TriggerStrength {
+    /// No adaptive trigger effects: the triggers stay free.
+    pub const OFF: Self = Self(0);
+    /// The title's own effects (the default).
+    pub const GAME: Self = Self(3);
+    /// The strongest level.
+    pub const MAX: Self = Self(8);
+    /// Every level, Off first.
+    pub const ALL: [Self; 9] = [Self(0), Self(1), Self(2), Self(3), Self(4), Self(5), Self(6), Self(7), Self(8)];
+
+    /// The strength at `level`, at most [`Self::MAX`].
+    #[must_use]
+    pub const fn at(level: u8) -> Self {
+        Self(if level > Self::MAX.0 { Self::MAX.0 } else { level })
+    }
+
+    /// Its level, 0 (off) to 8; 3 is the title's own.
+    #[must_use]
+    pub const fn level(self) -> u8 {
+        self.0
+    }
+
+    /// The strength's code, as `overlay.txt` and `VICTORY_DS_TRIGGER_STRENGTH`
+    /// spell it: its level.
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        ["0", "1", "2", "3", "4", "5", "6", "7", "8"][usize::from(self.0.min(8))]
+    }
+
+    /// The strength's name in the menu.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        ["Off", "1", "2", "3 (the game's)", "4", "5", "6", "7", "8"][usize::from(self.0.min(8))]
+    }
+
+    /// The strength `code` names: a level `0` to `8`, or a name (`off`,
+    /// `weak` 1, `medium` 2, `strong`/`game`/`default` 3, `max` 8), case and
+    /// spaces ignored.
+    #[must_use]
+    pub fn parse(code: &str) -> Option<Self> {
+        let code = code.trim().to_ascii_lowercase();
+        if let Ok(level) = code.parse::<u8>() {
+            return (level <= Self::MAX.0).then_some(Self(level));
+        }
+        match code.as_str() {
+            "off" | "none" => Some(Self::OFF),
+            "weak" | "low" => Some(Self(1)),
+            "medium" | "med" => Some(Self(2)),
+            "strong" | "game" | "default" | "normal" => Some(Self::GAME),
+            "max" | "full" => Some(Self::MAX),
+            _ => None,
+        }
+    }
+
+    /// A trigger effect's strength or amplitude `level` (1 to 8; 0 is none)
+    /// at this strength: times the strength's level / 3, rounded up so an
+    /// effect that is on stays on (at least 1), and at most 8; Off is 0.
+    #[must_use]
+    pub fn scale(self, level: u8) -> u8 {
+        match (self.0, level) {
+            (0, _) | (_, 0) => 0,
+            (3, level) => level,
+            (n, level) => (u16::from(level) * u16::from(n)).div_ceil(3).min(8) as u8,
+        }
+    }
+}
+
+static TRIGGER_STRENGTH: AtomicU8 = AtomicU8::new(TriggerStrength::GAME.level());
+static TRIGGER_STRENGTH_START: AtomicU8 = AtomicU8::new(TriggerStrength::GAME.level());
+/// Whether the title's trigger-motor rumble plays on a trigger that has no
+/// adaptive effect (on unless switched off).
+static TRIGGER_RUMBLE: AtomicU8 = AtomicU8::new(1);
+static TRIGGER_RUMBLE_START: AtomicU8 = AtomicU8::new(1);
+/// Who to tell when either trigger setting changes (the pad's writer, so the
+/// change shows at once).
+static TRIGGER_SETTINGS_CHANGED: OnceLock<fn()> = OnceLock::new();
+/// Whether this run shows a DualSense's trigger effects (`VICTORY_DUALSENSE=1`):
+/// the menu offers the trigger settings only then.
+static TRIGGER_SETTINGS_SHOWN: AtomicU8 = AtomicU8::new(0);
+
+/// Whether this run shows a DualSense's trigger effects, so the trigger
+/// settings mean something.
+#[must_use]
+pub fn trigger_settings_shown() -> bool {
+    TRIGGER_SETTINGS_SHOWN.load(Ordering::Relaxed) != 0
+}
+
+/// Marks this run as one that shows a DualSense's trigger effects.
+pub fn show_trigger_settings() {
+    TRIGGER_SETTINGS_SHOWN.store(1, Ordering::Relaxed);
+}
+
+/// The trigger strength now.
+#[must_use]
+pub fn trigger_strength() -> TriggerStrength {
+    TriggerStrength::at(TRIGGER_STRENGTH.load(Ordering::Relaxed))
+}
+
+/// The trigger strength the run started with (the menu marks changes against it).
+#[must_use]
+pub fn trigger_strength_start() -> TriggerStrength {
+    TriggerStrength::at(TRIGGER_STRENGTH_START.load(Ordering::Relaxed))
+}
+
+/// Sets the trigger strength, live.
+pub fn set_trigger_strength(strength: TriggerStrength) {
+    if TRIGGER_STRENGTH.swap(strength.level(), Ordering::Relaxed) != strength.level() {
+        trigger_settings_changed();
+    }
+}
+
+/// Whether the title's trigger-motor rumble plays on free triggers now.
+#[must_use]
+pub fn trigger_rumble() -> bool {
+    TRIGGER_RUMBLE.load(Ordering::Relaxed) != 0
+}
+
+/// Whether trigger rumble was on when the run started.
+#[must_use]
+pub fn trigger_rumble_start() -> bool {
+    TRIGGER_RUMBLE_START.load(Ordering::Relaxed) != 0
+}
+
+/// Switches trigger rumble, live.
+pub fn set_trigger_rumble(on: bool) {
+    if TRIGGER_RUMBLE.swap(u8::from(on), Ordering::Relaxed) != u8::from(on) {
+        trigger_settings_changed();
+    }
+}
+
+/// The start of a run: the trigger settings (from their switches or the
+/// menu's saved ones) and the run's start marks.
+pub fn init_trigger_settings(strength: TriggerStrength, rumble: bool) {
+    TRIGGER_STRENGTH_START.store(strength.level(), Ordering::Relaxed);
+    TRIGGER_STRENGTH.store(strength.level(), Ordering::Relaxed);
+    TRIGGER_RUMBLE_START.store(u8::from(rumble), Ordering::Relaxed);
+    TRIGGER_RUMBLE.store(u8::from(rumble), Ordering::Relaxed);
+}
+
+/// Registers who to tell when a trigger setting changes (once).
+pub fn on_trigger_settings_changed(hook: fn()) {
+    let _ = TRIGGER_SETTINGS_CHANGED.set(hook);
+}
+
+fn trigger_settings_changed() {
+    if let Some(hook) = TRIGGER_SETTINGS_CHANGED.get() {
+        hook();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{PadControl, fallback_key, letter_in_layout};
@@ -442,5 +609,58 @@ mod tests {
         init_prompt_style(PromptStyle::Keyboard);
         assert_eq!((prompt_style(), prompt_style_start()), (PromptStyle::Keyboard, PromptStyle::Keyboard));
         init_prompt_style(PromptStyle::Auto);
+    }
+
+    #[test]
+    fn each_trigger_strength_level_is_a_pad_step_for_the_titles_effects() {
+        use super::TriggerStrength;
+        let at = |effect: u8| TriggerStrength::ALL.map(|s| s.scale(effect));
+        // A pistol's R2 (3): one pad step per level, the title's own at 3.
+        assert_eq!(at(3), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        // An aim zone (2): on at every level but Off, never past 8.
+        assert_eq!(at(2), [0, 1, 2, 2, 3, 4, 4, 5, 6]);
+        assert_eq!(at(8), [0, 3, 6, 8, 8, 8, 8, 8, 8]);
+        assert_eq!(at(0), [0; 9]);
+        // The title's own level leaves every effect as it is.
+        assert!((0..=u8::MAX).all(|l| TriggerStrength::GAME.scale(l) == l));
+        // Every code names its level again; the old names still read.
+        for s in TriggerStrength::ALL {
+            assert_eq!(TriggerStrength::parse(s.code()), Some(s));
+        }
+        assert_eq!(TriggerStrength::parse(" Weak "), Some(TriggerStrength::at(1)));
+        assert_eq!(TriggerStrength::parse("medium"), Some(TriggerStrength::at(2)));
+        assert_eq!(TriggerStrength::parse("strong"), Some(TriggerStrength::GAME));
+        assert_eq!(TriggerStrength::parse("off"), Some(TriggerStrength::OFF));
+        assert_eq!(TriggerStrength::parse("max"), Some(TriggerStrength::MAX));
+        assert_eq!(TriggerStrength::parse("9"), None);
+        assert_eq!(TriggerStrength::parse("loud"), None);
+        assert_eq!(TriggerStrength::at(200), TriggerStrength::MAX);
+        assert_eq!(TriggerStrength::default(), TriggerStrength::GAME);
+    }
+
+    #[test]
+    fn a_changed_trigger_setting_is_told_once() {
+        use super::{
+            TriggerStrength, init_trigger_settings, on_trigger_settings_changed, set_trigger_rumble,
+            set_trigger_strength, trigger_rumble, trigger_strength, trigger_strength_start,
+        };
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static TOLD: AtomicU32 = AtomicU32::new(0);
+        fn told() {
+            TOLD.fetch_add(1, Ordering::Relaxed);
+        }
+        let _turn = STATE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        on_trigger_settings_changed(told);
+        init_trigger_settings(TriggerStrength::at(2), true);
+        let before = TOLD.load(Ordering::Relaxed);
+        set_trigger_strength(TriggerStrength::at(2));
+        set_trigger_rumble(true);
+        assert_eq!(TOLD.load(Ordering::Relaxed), before, "nothing changed");
+        set_trigger_strength(TriggerStrength::at(1));
+        set_trigger_rumble(false);
+        assert_eq!(TOLD.load(Ordering::Relaxed), before + 2);
+        assert_eq!((trigger_strength(), trigger_strength_start()), (TriggerStrength::at(1), TriggerStrength::at(2)));
+        assert!(!trigger_rumble());
+        init_trigger_settings(TriggerStrength::GAME, true);
     }
 }

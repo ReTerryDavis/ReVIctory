@@ -402,6 +402,27 @@ pub fn run(
                 })
                 .unwrap_or_default(),
         );
+        // A DualSense's trigger settings (the F1 menu's DualSense Triggers):
+        // the switches first, then what the menu saved last.
+        let strength = std::env::var("VICTORY_DS_TRIGGER_STRENGTH")
+            .ok()
+            .and_then(|s| victory_core::pad::TriggerStrength::parse(&s))
+            .or_else(|| {
+                victory_gpu::overlay::saved_setting("ds_trigger_strength")
+                    .and_then(|s| victory_core::pad::TriggerStrength::parse(&s))
+            })
+            .unwrap_or_default();
+        let switch = |v: &str| match v.trim() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        };
+        let trigger_rumble = std::env::var("VICTORY_DS_TRIGGER_RUMBLE")
+            .ok()
+            .and_then(|v| switch(&v))
+            .or_else(|| victory_gpu::overlay::saved_setting("ds_trigger_rumble").and_then(|v| switch(&v)))
+            .unwrap_or(true);
+        victory_core::pad::init_trigger_settings(strength, trigger_rumble);
         let style = match std::env::var("VICTORY_PROMPTS") {
             Ok(style) if style.eq_ignore_ascii_case("auto") => Some(Style::Auto),
             Ok(style) if style.eq_ignore_ascii_case("playstation") => Some(Style::PlayStation),
@@ -800,6 +821,13 @@ pub fn run(
         victory_hle::modules::gameinput::set_rumble_sink(Some(
             victory_loader::haptics::rumble_sink,
         ));
+        // The title's trigger-motor levels, played on a DualSense's free
+        // triggers (VICTORY_DUALSENSE, which the pad effects above read).
+        if victory_core::pad::trigger_settings_shown() {
+            victory_hle::modules::gameinput::set_trigger_rumble_sink(Some(
+                victory_loader::dualsense::set_trigger_rumble,
+            ));
+        }
         victory_loader::haptics::set_streaming_reporter(Some(|on| {
             victory_hle::modules::gameinput::set_usb_haptics_streaming(on)
         }));
@@ -809,7 +837,9 @@ pub fn run(
         return Ok(());
     }
     victory_loader::report_crashes();
-    victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
+    victory_loader::set_before_thread_shutdown(before_threads_end);
+    // A crash leaves the pad as a quit does: motors still, triggers free.
+    victory_loader::set_on_unhandled(release_pads);
     // NVIDIA Streamline is shut down before the process ends its other threads
     // (so Streamline's and its NGX plugins' own workers are still alive and none
     // of their locks was left taken) and before its DLLs are detached: otherwise
@@ -855,10 +885,27 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     victory_gpu::overlay::playtime::checkpoint();
     victory_hle::known_pipelines::flush();
+    release_pads();
     #[cfg(windows)]
     victory_recomp::log_summary();
     println!("title exited with {code}");
     Ok(())
+}
+
+/// Before the process ends its other threads: the list of pipelines the run
+/// used, then the PlayStation pad ([`release_pads`]).
+fn before_threads_end() {
+    victory_hle::known_pipelines::flush();
+    release_pads();
+}
+
+/// Leaves the pad as it was before the title ran: its motors still (a quit
+/// or a crash at the wheel left it vibrating), and with `VICTORY_DUALSENSE`
+/// a DualSense's triggers free and its light bar the default colour. Takes
+/// no lock another thread holds; safe to call more than once.
+fn release_pads() {
+    victory_hle::modules::gameinput::stop_rumble_for_exit();
+    victory_loader::dualsense::release_for_exit();
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and

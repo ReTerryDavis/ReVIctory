@@ -28,6 +28,8 @@
 
 use std::sync::{Condvar, Mutex};
 
+use victory_core::pad::TriggerStrength;
+
 /// A trigger effect, as the title describes it (the PS5 build's modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
@@ -164,6 +166,128 @@ pub fn encode(effect: Trigger) -> [u8; 11] {
         }
     }
     out
+}
+
+/// `effect` at the player's trigger strength (the F1 menu's Trigger strength,
+/// `VICTORY_DS_TRIGGER_STRENGTH`; after gamingwithhomie/larp 018661f): each
+/// resistance or vibration level scaled ([`TriggerStrength::scale`]), zones
+/// and positions kept, an effect that was on kept on; at Off, the trigger
+/// free. A vibration of amplitude 2 or more stays at 2 or more: one at the
+/// lowest force on every zone latches as resistance (larp #875), and a weak
+/// level must not turn the title's vibration into a stiff trigger.
+#[must_use]
+pub fn scaled(effect: Trigger, strength: TriggerStrength) -> Trigger {
+    if strength == TriggerStrength::OFF {
+        return Trigger::Off;
+    }
+    let s = |level: u8| strength.scale(level);
+    let v = |amplitude: u8| if amplitude >= 2 { strength.scale(amplitude).max(2) } else { strength.scale(amplitude) };
+    match effect {
+        Trigger::Off => Trigger::Off,
+        Trigger::Feedback { position, strength } => Trigger::Feedback {
+            position,
+            strength: s(strength),
+        },
+        Trigger::Weapon { start, end, strength } => Trigger::Weapon {
+            start,
+            end,
+            strength: s(strength),
+        },
+        Trigger::Vibration {
+            position,
+            amplitude,
+            frequency,
+        } => Trigger::Vibration {
+            position,
+            amplitude: v(amplitude),
+            frequency,
+        },
+        Trigger::MultiFeedback(zones) => Trigger::MultiFeedback(zones.map(s)),
+        Trigger::MultiVibration {
+            frequency,
+            amplitudes,
+        } => Trigger::MultiVibration {
+            frequency,
+            amplitudes: amplitudes.map(v),
+        },
+        Trigger::Slope {
+            start,
+            end,
+            start_strength,
+            end_strength,
+        } => Trigger::Slope {
+            start,
+            end,
+            start_strength: s(start_strength),
+            end_strength: s(end_strength),
+        },
+    }
+}
+
+/// A trigger motor's rumble level (`0.0..=1.0`) as a step, 0 (still) to 7.
+#[must_use]
+pub fn rumble_step(level: f32) -> u8 {
+    if level.is_finite() && level > 0.0 {
+        (level.min(1.0) * 7.0).round() as u8
+    } else {
+        0
+    }
+}
+
+/// A trigger rumble step (1 to 7) as the trigger's own vibration: along the
+/// whole pull, stronger and faster with the step, amplitude 2-8 at 35-80 Hz
+/// (after gamingwithhomie/larp 658645a). Amplitude 1 is never used: a
+/// vibration on every zone at the lowest force latches as resistance.
+#[must_use]
+pub fn rumble_effect(step: u8) -> Trigger {
+    let step = step.clamp(1, 7);
+    Trigger::Vibration {
+        position: 0,
+        amplitude: step + 1,
+        frequency: 28 + ((u16::from(step) * 52 + 3) / 7) as u8,
+    }
+}
+
+/// The triggers the pad is sent, per trigger: the title's own effect at the
+/// player's strength when it has one; else, with trigger rumble on, the
+/// title's trigger-motor rumble (`rumble`, steps) as a vibration at that
+/// strength; else free. A trigger the title never set and that has no
+/// rumble to stop stays as it is (`None`).
+#[must_use]
+pub fn triggers_to_send(
+    title: [Option<Trigger>; 2],
+    rumble: [u8; 2],
+    strength: TriggerStrength,
+    rumble_on: bool,
+) -> [Option<Trigger>; 2] {
+    std::array::from_fn(|i| match title[i] {
+        Some(effect) if effect != Trigger::Off => Some(scaled(effect, strength)),
+        _ if rumble_on && rumble[i] > 0 => Some(match scaled(rumble_effect(rumble[i]), strength) {
+            Trigger::Vibration { amplitude, .. } if amplitude < 2 => Trigger::Off,
+            effect => effect,
+        }),
+        // Free: and a rumble that just stopped (or was switched off) stops.
+        own => own.or((rumble_on || rumble[i] > 0).then_some(Trigger::Off)),
+    })
+}
+
+/// The title's trigger-motor rumble now, as steps (left, right).
+static TRIGGER_RUMBLE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// The title's trigger-motor rumble steps now (left, right).
+fn trigger_rumble_steps() -> [u8; 2] {
+    TRIGGER_RUMBLE.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes()
+}
+
+/// `SetRumbleState`'s trigger-motor levels (gameinput's trigger rumble sink):
+/// shown on the triggers when their step changes.
+pub fn set_trigger_rumble(left: f32, right: f32) {
+    let steps = u16::from_le_bytes([rumble_step(left), rumble_step(right)]);
+    if TRIGGER_RUMBLE.swap(steps, std::sync::atomic::Ordering::Relaxed) != steps
+        && victory_core::pad::trigger_rumble()
+    {
+        refresh();
+    }
 }
 
 /// What the controller should show; `None` where the title has not said.
@@ -445,7 +569,7 @@ mod host {
     impl Handle {
         /// Opens the NUL-terminated `path` for reading and writing, shared,
         /// so the input reader (`gameinput`'s HID pads) keeps its own handles.
-        fn open(path: &[u16]) -> Option<Handle> {
+        pub(super) fn open(path: &[u16]) -> Option<Handle> {
             // SAFETY: a NUL-terminated path.
             let h = unsafe {
                 CreateFileW(
@@ -632,6 +756,13 @@ pub fn show(out: Output) {
     }
 }
 
+/// Writes the latest output again, as the trigger settings and trigger
+/// rumble now make it.
+fn refresh() {
+    WANTED.lock().unwrap_or_else(|e| e.into_inner()).1 = false;
+    CHANGED.notify_one();
+}
+
 /// How long to wait for an output change before looking for the controller
 /// again while none is open.
 #[cfg(windows)]
@@ -642,7 +773,64 @@ const RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 #[cfg(windows)]
 const SPEAKER_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Opens the first Sony pad, if one is connected.
+/// What the pad is left with when we let it go (at its connection, and as the
+/// process ends): both triggers free on a DualSense (a DualShock 4 has no
+/// adaptive triggers), and, at the end, the light bar back to the default
+/// colour. A DualSense keeps a trigger effect until it is told otherwise, so
+/// without this a quit or a crash in a car left R2 stiff until the pad was
+/// unplugged (after gamingwithhomie/larp bb3ce1d and 0152f15).
+pub fn released(kind: Kind, light_bar: Option<[u8; 3]>) -> Output {
+    Output {
+        triggers: match kind {
+            Kind::DualSense => [Some(Trigger::Off), Some(Trigger::Off)],
+            Kind::DualShock4 => [None, None],
+        },
+        light_bar,
+    }
+}
+
+/// Whether the output thread runs (`VICTORY_DUALSENSE` / `VICTORY_DUALSHOCK`):
+/// only then is the pad ours to release at the end.
+#[cfg(windows)]
+static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The pad the output thread opened last: its NUL-terminated path and what it
+/// is, for [`release_for_exit`] (which then needs no device search, so it is
+/// safe to call as a crash ends the process).
+#[cfg(windows)]
+static OPEN_PAD: Mutex<Option<(Vec<u16>, Device)>> = Mutex::new(None);
+
+/// Lets the pad go as the process ends ([`released`]): opens the pad the
+/// output thread uses for one report of its own, so a write that thread has
+/// in hand does not hold this up. Once only; nothing if the output thread
+/// never ran or found no pad, and nothing waits for a lock another thread
+/// holds.
+#[cfg(windows)]
+pub fn release_for_exit() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if !STARTED.load(Ordering::Acquire) || DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Ok(open) = OPEN_PAD.try_lock() else {
+        return;
+    };
+    let Some((path, d)) = open.as_ref() else {
+        return;
+    };
+    let Some(mut handle) = host::Handle::open(path) else {
+        return;
+    };
+    let out = released(d.kind, Some(LIGHT_BAR_DEFAULT));
+    match handle.write(&report_for(d, &out, 0, false)) {
+        Ok(()) => tracing::info!("Sony pad: triggers released and light bar reset at exit"),
+        Err(e) => tracing::warn!(error = %e, "Sony pad: could not release the triggers at exit"),
+    }
+}
+
+/// Opens the first Sony pad, if one is connected, and frees its triggers
+/// ([`released`]): an effect a run before this one left (a crash, or a quit
+/// through another path) is not kept.
 #[cfg(windows)]
 fn open() -> Option<(Device, host::Handle)> {
     let (d, mut handle) = host::open_first()?;
@@ -655,6 +843,14 @@ fn open() -> Option<(Device, host::Handle)> {
             Err(e) => tracing::warn!(error = %e, "Sony pad: could not enable the internal speaker"),
         }
     }
+    if matches!(d.kind, Kind::DualSense) {
+        let out = released(d.kind, None);
+        if let Err(e) = handle.write(&report_for(&d, &out, 0, speaker_enabled())) {
+            tracing::warn!(error = %e, "Sony pad: could not free the triggers on connecting");
+        }
+    }
+    let path: Vec<u16> = d.path.encode_utf16().chain([0]).collect();
+    *OPEN_PAD.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, d.clone()));
     tracing::info!(
         path = %d.path,
         kind = ?d.kind,
@@ -719,6 +915,8 @@ pub fn report_for(d: &Device, out: &Output, seq: u8, speaker: bool) -> Vec<u8> {
 #[cfg(windows)]
 pub fn start() {
     const NONE: &str = "Sony pad: no DualSense or DualShock 4 found over HID; light bar and trigger effects are not shown";
+    STARTED.store(true, std::sync::atomic::Ordering::Release);
+    victory_core::pad::on_trigger_settings_changed(refresh);
     let spawned = std::thread::Builder::new()
         .name("victory-sony-pad".into())
         .spawn(|| {
@@ -787,6 +985,12 @@ pub fn start() {
                     // per connection, before the first colour.
                     let mut written = Ok(());
                     let mut out = out;
+                    out.triggers = triggers_to_send(
+                        out.triggers,
+                        trigger_rumble_steps(),
+                        victory_core::pad::trigger_strength(),
+                        victory_core::pad::trigger_rumble(),
+                    );
                     if d.kind == Kind::DualSense {
                         if !released {
                             written = handle.write(&light_bar_release_report(d, next_seq()));
@@ -823,6 +1027,128 @@ pub fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Letting a DualSense go frees both triggers (mode 0x05, flagged valid
+    /// so the pad takes it) and leaves the light bar to what is asked; a
+    /// DualShock 4 has no triggers to free.
+    #[test]
+    fn a_released_dualsense_has_both_triggers_free() {
+        let out = released(Kind::DualSense, Some(LIGHT_BAR_DEFAULT));
+        assert_eq!(out.triggers, [Some(Trigger::Off), Some(Trigger::Off)]);
+        assert_eq!(out.light_bar, Some(LIGHT_BAR_DEFAULT));
+        let c = common(&out);
+        assert_eq!(c[0] & 0x0c, 0x0c, "both trigger fields valid");
+        assert_eq!((c[10], c[21]), (0x05, 0x05), "R2 and L2 off");
+        assert_eq!(c[1] & 0x04, 0x04, "light bar valid");
+        // At connection the light bar is not touched.
+        let at_connect = common(&released(Kind::DualSense, None));
+        assert_eq!(at_connect[1] & 0x04, 0);
+        let ds4 = released(Kind::DualShock4, Some(LIGHT_BAR_DEFAULT));
+        assert_eq!(ds4.triggers, [None, None]);
+    }
+
+    /// A strength level scales every kind of effect's levels and keeps its
+    /// zones; the title's own level (3) leaves it; Off frees the trigger.
+    #[test]
+    fn the_trigger_strength_scales_every_effect() {
+        let level = TriggerStrength::at;
+        let (game, off) = (TriggerStrength::GAME, TriggerStrength::OFF);
+        // A pistol's R2 as the title sets it: one pad step per level.
+        let pistol = Trigger::Weapon { start: 2, end: 6, strength: 3 };
+        assert_eq!(scaled(pistol, game), pistol);
+        for (n, strength) in [(1, 1), (2, 2), (4, 4), (6, 6), (8, 8)] {
+            assert_eq!(scaled(pistol, level(n)), Trigger::Weapon { start: 2, end: 6, strength });
+        }
+        assert_eq!(scaled(pistol, off), Trigger::Off);
+        assert_eq!(
+            scaled(Trigger::Feedback { position: 3, strength: 1 }, level(1)),
+            Trigger::Feedback { position: 3, strength: 1 },
+            "an effect that is on stays on"
+        );
+        assert_eq!(
+            scaled(Trigger::Feedback { position: 3, strength: 6 }, level(8)),
+            Trigger::Feedback { position: 3, strength: 8 },
+            "never past the pad's strongest"
+        );
+        // A vibration stays a vibration: never down to the force that latches.
+        assert_eq!(
+            scaled(Trigger::Vibration { position: 0, amplitude: 6, frequency: 40 }, level(1)),
+            Trigger::Vibration { position: 0, amplitude: 2, frequency: 40 }
+        );
+        assert_eq!(
+            scaled(Trigger::Vibration { position: 0, amplitude: 3, frequency: 40 }, level(1)),
+            Trigger::Vibration { position: 0, amplitude: 2, frequency: 40 }
+        );
+        assert_eq!(
+            scaled(Trigger::Vibration { position: 0, amplitude: 3, frequency: 40 }, level(6)),
+            Trigger::Vibration { position: 0, amplitude: 6, frequency: 40 }
+        );
+        // The L2 aim zones (2 and 3).
+        assert_eq!(
+            scaled(Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 3, 2, 2]), level(1)),
+            Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 1, 1, 1, 1])
+        );
+        assert_eq!(
+            scaled(Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 3, 2, 2]), level(6)),
+            Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 4, 6, 4, 4])
+        );
+        assert_eq!(
+            scaled(Trigger::MultiVibration { frequency: 42, amplitudes: [0, 0, 0, 0, 0, 0, 0, 1, 8, 0] }, level(1)),
+            Trigger::MultiVibration { frequency: 42, amplitudes: [0, 0, 0, 0, 0, 0, 0, 1, 3, 0] }
+        );
+        assert_eq!(
+            scaled(Trigger::Slope { start: 1, end: 7, start_strength: 0, end_strength: 3 }, level(5)),
+            Trigger::Slope { start: 1, end: 7, start_strength: 0, end_strength: 5 }
+        );
+        // The encodings keep their zones: only the forces change.
+        let zones = Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 3, 2, 8]);
+        let (full, weak) = (encode(zones), encode(scaled(zones, level(1))));
+        assert_eq!((full[0], full[1..3].to_vec()), (weak[0], weak[1..3].to_vec()));
+        // Triggers the title has not set stay unset.
+        assert_eq!(triggers_to_send([None, Some(pistol)], [0, 0], off, false), [None, Some(Trigger::Off)]);
+    }
+
+    /// Trigger rumble plays on a trigger with no effect of its own, at the
+    /// player's strength, and stops (the trigger freed) when it ends.
+    #[test]
+    fn trigger_rumble_fills_a_trigger_without_an_effect() {
+        let level = TriggerStrength::at;
+        let (game, off) = (TriggerStrength::GAME, TriggerStrength::OFF);
+        let weapon = Trigger::Weapon { start: 2, end: 6, strength: 8 };
+        assert_eq!(rumble_step(0.0), 0);
+        assert_eq!(rumble_step(0.05), 0);
+        assert_eq!(rumble_step(0.5), 4);
+        assert_eq!(rumble_step(1.5), 7);
+        assert_eq!(rumble_step(f32::NAN), 0);
+        assert_eq!(rumble_effect(1), Trigger::Vibration { position: 0, amplitude: 2, frequency: 35 });
+        assert_eq!(rumble_effect(7), Trigger::Vibration { position: 0, amplitude: 8, frequency: 80 });
+        // The title's effect wins on its trigger; the other trigger rumbles.
+        assert_eq!(
+            triggers_to_send([None, Some(weapon)], [4, 4], game, true),
+            [Some(rumble_effect(4)), Some(weapon)]
+        );
+        // A trigger the title freed (Off) rumbles too.
+        assert_eq!(triggers_to_send([Some(Trigger::Off), None], [7, 0], game, true)[0], Some(rumble_effect(7)));
+        // At a lower level the vibration is weaker, but still a vibration.
+        assert_eq!(
+            triggers_to_send([None, None], [7, 0], level(2), true)[0],
+            Some(Trigger::Vibration { position: 0, amplitude: 6, frequency: 80 })
+        );
+        assert_eq!(
+            triggers_to_send([None, None], [2, 0], level(1), true)[0],
+            Some(Trigger::Vibration { position: 0, amplitude: 2, frequency: 43 })
+        );
+        assert_eq!(
+            triggers_to_send([None, None], [2, 0], level(8), true)[0],
+            Some(Trigger::Vibration { position: 0, amplitude: 8, frequency: 43 })
+        );
+        assert_eq!(triggers_to_send([None, None], [7, 7], off, true), [Some(Trigger::Off); 2]);
+        // Rumble over, or switched off while it played: the trigger is freed.
+        assert_eq!(triggers_to_send([None, None], [0, 0], game, true), [Some(Trigger::Off); 2]);
+        assert_eq!(triggers_to_send([None, None], [5, 0], game, false), [Some(Trigger::Off), None]);
+        // Switched off and still: untouched.
+        assert_eq!(triggers_to_send([None, None], [0, 0], game, false), [None, None]);
+    }
 
     #[test]
     fn trigger_encodings() {

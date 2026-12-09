@@ -378,6 +378,7 @@ pub(crate) enum Tab {
     Display,
     Graphics,
     Overlay,
+    Controller,
     Keys,
     Achievements,
     Cheats,
@@ -386,10 +387,11 @@ pub(crate) enum Tab {
 }
 
 #[cfg(test)]
-const TABS: [(Tab, &str); 8] = [
+const TABS: [(Tab, &str); 9] = [
     (Tab::Display, "Display"),
     (Tab::Graphics, "Graphics"),
     (Tab::Overlay, "Overlay"),
+    (Tab::Controller, "Controller"),
     (Tab::Keys, "Keys"),
     (Tab::Achievements, "Achievements"),
     (Tab::Cheats, "Cheats"),
@@ -744,6 +746,26 @@ fn vice_slider(ui: &mut egui::Ui, value: &mut f32, min: f32, max: f32) -> egui::
         p.rect(thumb, 1.0, TEXT, Stroke::new(1.0f32, ROSE), StrokeKind::Outside);
     }
     response
+}
+
+/// Marks under a [`vice_slider`] of whole levels `0..=max` (its `rect`): one
+/// at each level, and a taller green one, above the rail too, at `default`.
+fn level_ticks(ui: &egui::Ui, rect: Rect, max: u8, default: u8) {
+    if !ui.is_rect_visible(rect) || max == 0 {
+        return;
+    }
+    let p = ui.painter();
+    let (left, right, mid) = (rect.left() + 5.0, rect.right() - 5.0, rect.center().y);
+    for level in 0..=max {
+        let x = left + (right - left) * f32::from(level) / f32::from(max);
+        if level == default {
+            let stroke = Stroke::new(1.5f32, TEAL);
+            p.line_segment([pos2(x, mid + 7.0), pos2(x, rect.bottom())], stroke);
+            p.line_segment([pos2(x, rect.top()), pos2(x, mid - 7.0)], stroke);
+        } else {
+            p.line_segment([pos2(x, mid + 8.0), pos2(x, rect.bottom())], Stroke::new(1.0f32, FAINT));
+        }
+    }
 }
 
 /// Compact inline stepper (`‹ Value ›`), returning `-1`, `0`, or `+1`.
@@ -2862,6 +2884,36 @@ fn mod_bind_reset(_: &mut MenuState) {
     super::modmenu::set_bind_mask(super::modmenu::bind_mask_start());
 }
 
+fn prompt_style_changed(_: &MenuState) -> bool {
+    victory_core::pad::prompt_style() != victory_core::pad::prompt_style_start()
+}
+
+fn prompt_style_reset(_: &mut MenuState) {
+    let start = victory_core::pad::prompt_style_start();
+    victory_core::pad::set_prompt_style(start);
+    super::save("prompt_style", start.code());
+}
+
+fn trigger_strength_changed(_: &MenuState) -> bool {
+    victory_core::pad::trigger_strength() != victory_core::pad::trigger_strength_start()
+}
+
+fn trigger_strength_reset(_: &mut MenuState) {
+    let start = victory_core::pad::trigger_strength_start();
+    victory_core::pad::set_trigger_strength(start);
+    super::save("ds_trigger_strength", start.code());
+}
+
+fn trigger_rumble_changed(_: &MenuState) -> bool {
+    victory_core::pad::trigger_rumble() != victory_core::pad::trigger_rumble_start()
+}
+
+fn trigger_rumble_reset(_: &mut MenuState) {
+    let start = victory_core::pad::trigger_rumble_start();
+    victory_core::pad::set_trigger_rumble(start);
+    super::save("ds_trigger_rumble", if start { "1" } else { "0" });
+}
+
 fn bindings_changed(_: &MenuState) -> bool {
     bindings::snapshot() != Bindings::built_in()
 }
@@ -2911,6 +2963,15 @@ fn page_reset_items(page: SidebarPage) -> Vec<ResetItem> {
                 ResetItem::Custom { label: "Controller toggle bind", changed: mod_bind_changed, reset: mod_bind_reset },
             ]);
         }
+        SidebarPage::Controller => items.extend([
+            ResetItem::Custom { label: "Prompt icons", changed: prompt_style_changed, reset: prompt_style_reset },
+            ResetItem::Custom {
+                label: "DualSense trigger strength",
+                changed: trigger_strength_changed,
+                reset: trigger_strength_reset,
+            },
+            ResetItem::Custom { label: "DualSense trigger rumble", changed: trigger_rumble_changed, reset: trigger_rumble_reset },
+        ]),
         SidebarPage::Keys => items.push(ResetItem::Custom {
             label: "Keyboard & mouse bindings",
             changed: bindings_changed,
@@ -3123,48 +3184,6 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
         }
         tracing::info!("menu: FSR for the next start = {} (version {})", picked.0, picked.1);
         state.fsr_next = Some(picked);
-    }
-
-    // Button prompts: the title's icon movie can carry all three styles (Xbox
-    // pictures, PlayStation symbols, keyboard key caps) and the launcher asks
-    // for that (VICTORY_PROMPTS=auto, the default); the picker here pins one
-    // live instead of following the last input device
-    // (gamingwithhomie/larp#3548, "picked in F10").
-    section_label(ui, "Button Prompts");
-    let cur_prompt = victory_core::pad::prompt_style();
-    let mut picked_prompt = cur_prompt;
-    let prompt_active = glass_row(
-        ui,
-        state,
-        "display.prompt_style",
-        "Prompt icons",
-        Some(("Xbox, PlayStation or keyboard key caps; Auto follows the last device", DIM)),
-        Some(("LIVE", TEAL_SOFT, TEAL)),
-        cur_prompt != victory_core::pad::prompt_style_start(),
-        |ui| {
-            egui::ComboBox::from_id_salt("victory prompt style")
-                .selected_text(RichText::new(cur_prompt.label()).size(11.5).strong().color(TEXT))
-                .width(154.0)
-                .show_ui(ui, |ui| {
-                    for style in victory_core::pad::PromptStyle::ALL {
-                        if ui.selectable_label(cur_prompt == style, style.label()).clicked() {
-                            picked_prompt = style;
-                        }
-                    }
-                });
-        },
-    );
-    if picked_prompt != cur_prompt {
-        victory_core::pad::set_prompt_style(picked_prompt);
-        super::save("prompt_style", picked_prompt.code());
-        tracing::info!(style = picked_prompt.code(), "menu: the prompt icons' style");
-    }
-    if prompt_active {
-        *inspector = InspectorInfo {
-            title: "Button Prompt Icons".to_owned(),
-            body: "The icons the title shows for controls: Xbox pictures, PlayStation symbols or keyboard key caps. Auto follows the device you last used. Applies live when the launcher's Button prompts is Auto (the default) and is remembered for future runs.".to_owned(),
-            reset_entry: None,
-        };
     }
 
     ray_tracing_section(ui, state, inspector);
@@ -3382,6 +3401,146 @@ fn stage_quality_preset(state: &mut MenuState, knobs: &[TitleKnob], tier: u32) {
         if target != k.value {
             state.title_edits.push((k.name, target));
         }
+    }
+}
+
+// ============================================================================
+// Tab: Controller (button prompts, a DualSense's adaptive triggers)
+// ============================================================================
+
+/// The Controller page: the prompt icons the title shows, and a DualSense's
+/// adaptive trigger settings when the run shows them.
+fn controller_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
+    // Button prompts: the title's icon movie can carry all three styles (Xbox
+    // pictures, PlayStation symbols, keyboard key caps) and the launcher asks
+    // for that (VICTORY_PROMPTS=auto, the default); the picker here pins one
+    // live instead of following the last input device
+    // (gamingwithhomie/larp#3548, "picked in F10").
+    section_label(ui, "Button Prompts");
+    let cur_prompt = victory_core::pad::prompt_style();
+    let mut picked_prompt = cur_prompt;
+    let prompt_active = glass_row(
+        ui,
+        state,
+        "controller.prompt_style",
+        "Prompt icons",
+        Some(("Xbox, PlayStation or keyboard key caps; Auto follows the last device", DIM)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        cur_prompt != victory_core::pad::prompt_style_start(),
+        |ui| {
+            egui::ComboBox::from_id_salt("victory prompt style")
+                .selected_text(RichText::new(cur_prompt.label()).size(11.5).strong().color(TEXT))
+                .width(154.0)
+                .show_ui(ui, |ui| {
+                    for style in victory_core::pad::PromptStyle::ALL {
+                        if ui.selectable_label(cur_prompt == style, style.label()).clicked() {
+                            picked_prompt = style;
+                        }
+                    }
+                });
+        },
+    );
+    if picked_prompt != cur_prompt {
+        victory_core::pad::set_prompt_style(picked_prompt);
+        super::save("prompt_style", picked_prompt.code());
+        tracing::info!(style = picked_prompt.code(), "menu: the prompt icons' style");
+    }
+    if prompt_active {
+        *inspector = InspectorInfo {
+            title: "Button Prompt Icons".to_owned(),
+            body: "The icons the title shows for controls: Xbox pictures, PlayStation symbols or keyboard key caps. Auto follows the device you last used. Applies live when the launcher's Button prompts is Auto (the default) and is remembered for future runs.".to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    if victory_core::pad::trigger_settings_shown() {
+        dualsense_section(ui, state, inspector);
+    } else {
+        section_label(ui, "DualSense Triggers");
+        note(
+            ui,
+            "A DualSense's adaptive triggers, light bar and USB haptics are off: turn on PlayStation controller features in the launcher (Settings, Gameplay & Startup).",
+            DIM,
+        );
+    }
+}
+
+/// The DualSense's adaptive trigger settings (only in a run that shows them,
+/// `VICTORY_DUALSENSE=1`): live, and remembered for later runs.
+fn dualsense_section(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
+    use victory_core::pad::{TriggerStrength, set_trigger_strength, trigger_strength, trigger_strength_start};
+    section_label(ui, "DualSense Triggers");
+    let cur = trigger_strength();
+    let mut picked = cur;
+    let active = glass_row(
+        ui,
+        state,
+        "dualsense.trigger_strength",
+        "Trigger strength",
+        Some(("Game default: 3 (the green mark) · how hard the adaptive triggers push back", DIM)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        cur != trigger_strength_start(),
+        |ui| {
+            let game = TriggerStrength::GAME.level();
+            let max = TriggerStrength::MAX.level();
+            // The value in a box of a fixed width, painted: the row lays its
+            // controls out from the right, so a wider text would move the
+            // slider under the pointer and a drag would flip between levels.
+            let shown = match cur.level() {
+                0 => "Off".to_owned(),
+                n => n.to_string(),
+            };
+            let (value_rect, _) = ui.allocate_exact_size(vec2(26.0, 20.0), Sense::hover());
+            let value_color = if cur.level() == game { TEAL } else { TEXT };
+            ui.painter().text(value_rect.right_center(), Align2::RIGHT_CENTER, shown, FontId::proportional(11.5), value_color);
+            let mut v = f32::from(cur.level());
+            let slider = vice_slider(ui, &mut v, 0.0, f32::from(max));
+            level_ticks(ui, slider.rect, max, game);
+            if slider.changed() {
+                // Whole levels only: the setting changes (and is saved) once
+                // per step, not once per frame of a drag.
+                picked = TriggerStrength::at(v.round() as u8);
+            }
+        },
+    );
+    if picked != cur {
+        set_trigger_strength(picked);
+        super::save("ds_trigger_strength", picked.code());
+        tracing::info!(strength = picked.code(), "menu: the DualSense's trigger strength");
+    }
+    if active {
+        *inspector = InspectorInfo {
+            title: "DualSense Trigger Strength".to_owned(),
+            body: "Scales the game's adaptive trigger effects (weapon resistance, the throttle notch, trigger vibration). 3 is the game's own; each level is the game's strength times level / 3, so a pistol's trigger goes up or down one step of the pad's resistance per level, 1 lightest to 8 strongest. The game's effects are light (about 3 of the pad's 8 steps), so the levels above 3 are where most of the range is. Off leaves the triggers free. Applies at once and is remembered for future runs; VICTORY_DS_TRIGGER_STRENGTH (0 to 8) sets it at start.".to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    let rumble = victory_core::pad::trigger_rumble();
+    let mut rumble_picked = rumble;
+    let rumble_active = glass_row(
+        ui,
+        state,
+        "dualsense.trigger_rumble",
+        "Trigger rumble",
+        Some(("The game's trigger motors as vibration in a free trigger", DIM)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        rumble != victory_core::pad::trigger_rumble_start(),
+        |ui| {
+            vice_toggle(ui, &mut rumble_picked);
+        },
+    );
+    if rumble_picked != rumble {
+        victory_core::pad::set_trigger_rumble(rumble_picked);
+        super::save("ds_trigger_rumble", if rumble_picked { "1" } else { "0" });
+        tracing::info!(on = rumble_picked, "menu: the DualSense's trigger rumble");
+    }
+    if rumble_active {
+        *inspector = InspectorInfo {
+            title: "DualSense Trigger Rumble".to_owned(),
+            body: "The game drives an Xbox pad's trigger motors too. With this on, a trigger without an adaptive effect of its own vibrates with them, at the trigger strength above; an adaptive effect always comes first. Applies at once and is remembered for future runs; VICTORY_DS_TRIGGER_RUMBLE=0 turns it off at start.".to_owned(),
+            reset_entry: None,
+        };
     }
 }
 
@@ -5029,6 +5188,20 @@ fn global_search_view(ui: &mut egui::Ui, state: &mut MenuState, q: &str, inspect
                 super::feed::set_menu_open(super::overlay_active());
             }
         });
+    }
+    if matches("controller gamepad pad dualsense playstation ps5 trigger adaptive rumble prompts icons buttons") {
+        hits += 1;
+        show_sys_header(ui, &mut sys_matched);
+        let mut go_controller = false;
+        glass_row(ui, state, "gsearch.controller", "Controller settings", Some(("Prompt icons, DualSense triggers", DIM)), None, false, |ui| {
+            if chip_button(ui, "Open Controller →", false, true).clicked() {
+                go_controller = true;
+            }
+        });
+        if go_controller {
+            state.tab = Tab::Controller;
+            state.global_search.clear();
+        }
     }
     if matches("fps cap frame rate limit 30 60 120 uncapped display fsr dlss upscaler ray tracing rt dxr") {
         hits += 1;
@@ -7362,6 +7535,7 @@ const MENU_MAX_H: f32 = 1040.0;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SidebarGroup {
     System,
+    Controls,
     Trainer,
     Developer,
 }
@@ -7370,6 +7544,7 @@ impl SidebarGroup {
     fn label(self) -> &'static str {
         match self {
             SidebarGroup::System => "SYSTEM",
+            SidebarGroup::Controls => "CONTROLS",
             SidebarGroup::Trainer => "TRAINER",
             SidebarGroup::Developer => "DEVELOPER",
         }
@@ -7381,6 +7556,7 @@ enum SidebarPage {
     Display,
     Graphics,
     Overlay,
+    Controller,
     Keys,
     Achievements,
     Player,
@@ -7395,12 +7571,13 @@ enum SidebarPage {
 }
 
 impl SidebarPage {
-    const ALL: [SidebarPage; 14] = [
+    const ALL: [SidebarPage; 15] = [
         SidebarPage::Display,
         SidebarPage::Graphics,
         SidebarPage::Overlay,
-        SidebarPage::Keys,
         SidebarPage::Achievements,
+        SidebarPage::Controller,
+        SidebarPage::Keys,
         SidebarPage::Player,
         SidebarPage::Vehicles,
         SidebarPage::Weapons,
@@ -7414,11 +7591,10 @@ impl SidebarPage {
 
     fn group(self) -> SidebarGroup {
         match self {
-            SidebarPage::Display
-            | SidebarPage::Graphics
-            | SidebarPage::Overlay
-            | SidebarPage::Keys
-            | SidebarPage::Achievements => SidebarGroup::System,
+            SidebarPage::Display | SidebarPage::Graphics | SidebarPage::Overlay | SidebarPage::Achievements => {
+                SidebarGroup::System
+            }
+            SidebarPage::Controller | SidebarPage::Keys => SidebarGroup::Controls,
             SidebarPage::Player
             | SidebarPage::Vehicles
             | SidebarPage::Weapons
@@ -7435,6 +7611,7 @@ impl SidebarPage {
             SidebarPage::Display => "Display & FPS",
             SidebarPage::Graphics => "Graphics Quality",
             SidebarPage::Overlay => "HUD & Overlay",
+            SidebarPage::Controller => "Controller",
             SidebarPage::Keys => "Keyboard & Mouse",
             SidebarPage::Achievements => "Achievements",
             SidebarPage::Player => "Player & Wanted",
@@ -7454,6 +7631,7 @@ impl SidebarPage {
             SidebarPage::Display => "Frame rate cap, upscaler, frame generation & ray tracing",
             SidebarPage::Graphics => "Live quality presets & engine graphics knobs",
             SidebarPage::Overlay => "Controller mod menu, F3 HUD, speedometer & menu layout",
+            SidebarPage::Controller => "Button prompt icons & DualSense adaptive triggers",
             SidebarPage::Keys => "Rebind the keyboard and mouse keys of each action",
             SidebarPage::Achievements => "The achievements the title unlocked, kept on this PC",
             SidebarPage::Player => "Survivability, abilities, wanted level & teleport",
@@ -7473,6 +7651,7 @@ impl SidebarPage {
             Tab::Display => SidebarPage::Display,
             Tab::Graphics => SidebarPage::Graphics,
             Tab::Overlay => SidebarPage::Overlay,
+            Tab::Controller => SidebarPage::Controller,
             Tab::Keys => SidebarPage::Keys,
             Tab::Achievements => SidebarPage::Achievements,
             Tab::Cheats => match state.cheat_subtab {
@@ -7494,6 +7673,7 @@ impl SidebarPage {
             SidebarPage::Display => state.tab = Tab::Display,
             SidebarPage::Graphics => state.tab = Tab::Graphics,
             SidebarPage::Overlay => state.tab = Tab::Overlay,
+            SidebarPage::Controller => state.tab = Tab::Controller,
             SidebarPage::Keys => state.tab = Tab::Keys,
             SidebarPage::Achievements => state.tab = Tab::Achievements,
             SidebarPage::Player => {
@@ -7554,6 +7734,7 @@ fn visible_sidebar_pages() -> Vec<SidebarPage> {
                 *p != SidebarPage::Graphics
                     && (*p != SidebarPage::Achievements || crate::achieve::enabled())
             }
+            SidebarGroup::Controls => true,
             SidebarGroup::Trainer => cheats,
             SidebarGroup::Developer => dev,
         })
@@ -8062,6 +8243,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                             Tab::Display => display_tab(ui, stats, state, &mut inspector),
                             Tab::Graphics => graphics_tab(ui, state, &mut inspector),
                             Tab::Overlay => overlay_tab(ui, state, &mut inspector),
+                            Tab::Controller => controller_tab(ui, state, &mut inspector),
                             Tab::Keys => keys_tab(ui, state, &mut inspector),
                             Tab::Achievements => achievements_tab(ui, state, &mut inspector),
                             Tab::Cheats => cheats_tab(ui, state, &mut inspector),
@@ -8357,7 +8539,7 @@ pub(crate) mod tests {
 
     #[test]
     fn every_page_offers_every_setting_it_shows_for_a_reset() {
-        for page in [SidebarPage::Display, SidebarPage::Overlay, SidebarPage::Keys] {
+        for page in [SidebarPage::Display, SidebarPage::Overlay, SidebarPage::Controller, SidebarPage::Keys] {
             let items = page_reset_items(page);
             assert!(!items.is_empty(), "{page:?} should have settings to put back");
             for item in &items {
