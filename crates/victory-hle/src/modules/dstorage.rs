@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Tables};
@@ -175,9 +175,12 @@ extern "system" fn create_status_array(
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let written = (0..capacity).map(|_| AtomicU64::new(0)).collect();
     let written_us = (0..capacity).map(|_| AtomicU64::new(0)).collect();
+    let enqueued_us = (0..capacity).map(|_| AtomicU64::new(0)).collect();
+    let first_look_us = (0..capacity).map(|_| AtomicU64::new(0)).collect();
+    let class = (0..capacity).map(|_| AtomicU8::new(counts::NORMAL as u8)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries, written, written_us },
+        StatusArray { entries, written, written_us, enqueued_us, first_look_us, class },
     );
     put(out, array)
 }
@@ -484,6 +487,15 @@ struct StatusArray {
     /// When each entry was written ([`counts::now_us`], always); 0 once the
     /// title has seen it.
     written_us: Box<[AtomicU64]>,
+    /// When each entry was enqueued ([`counts::now_us`]), for the age at the
+    /// title's first look (`counts::decode_line`).
+    enqueued_us: Box<[AtomicU64]>,
+    /// The title's first look at each entry ([`counts::now_us`]; 0: not
+    /// looked at yet), whether or not the entry was written by then.
+    first_look_us: Box<[AtomicU64]>,
+    /// Each entry's batch's priority class (0 low, 1 normal, 2 high): the
+    /// queue's, written when the batch is submitted.
+    class: Box<[AtomicU8]>,
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -500,23 +512,45 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
 /// reads the result itself.
+///
+/// This is the batch's first consumer, and the last one this HLE sees: after
+/// a look that finds it done the title may give the bytes to the GPU, which
+/// has no call back into here (`counts::decode_line`). The look itself is
+/// timed, done or not, so that the decode's queue age can be told apart from
+/// a consumer that had not asked yet.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let _doing = crate::title_pump::doing(crate::title_pump::Doing::Status);
     let done = status_result(this, index) != E_PENDING;
     counts::looked(done);
-    if done {
-        // SAFETY: as above.
-        let written = &unsafe { &*this }.state.written_us;
-        if let Some(at) = written.get(index as usize).map(|w| w.swap(0, Ordering::Relaxed)).filter(|&at| at != 0) {
-            counts::seen(counts::now_us().saturating_sub(at));
+    // SAFETY: an array we created and the title still holds.
+    let state = &unsafe { &*this }.state;
+    let i = index as usize;
+    // The title's first ask about this entry: when, and whether it found the
+    // batch still decoding (so that the age to it can be compared with the
+    // decode's own queue age, by class).
+    if let (Some(first), Some(enqueued), Some(class)) = (state.first_look_us.get(i), state.enqueued_us.get(i), state.class.get(i))
+        && first.load(Ordering::Relaxed) == 0
+    {
+        let now = counts::now_us();
+        if first.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            counts::first_look(
+                usize::from(class.load(Ordering::Relaxed)),
+                now.saturating_sub(enqueued.load(Ordering::Relaxed)),
+                done,
+            );
         }
     }
-    if done && stream_log::on() {
-        // SAFETY: as above.
-        let written = &unsafe { &*this }.state.written;
-        if let Some(at) = written.get(index as usize).map(|w| w.swap(0, Ordering::Relaxed)).filter(|&at| at != 0) {
-            stream_log::line(format_args!("P\t{:x}\t{at}\t{}", this as usize, stream_log::now()));
-        }
+    if done
+        && let Some(at) = state.written_us.get(i).map(|w| w.swap(0, Ordering::Relaxed)).filter(|&at| at != 0)
+    {
+        let class = state.class.get(i).map_or(counts::NORMAL, |c| usize::from(c.load(Ordering::Relaxed)));
+        counts::seen(counts::now_us().saturating_sub(at), class);
+    }
+    if done
+        && stream_log::on()
+        && let Some(at) = state.written.get(i).map(|w| w.swap(0, Ordering::Relaxed)).filter(|&at| at != 0)
+    {
+        stream_log::line(format_args!("P\t{:x}\t{at}\t{}", this as usize, stream_log::now()));
     }
     done
 }
@@ -586,7 +620,8 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
-    /// A start waited for staging space since the last finish.
+    /// A start waited for staging space or decode admission since the last
+    /// finish.
     starved: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
@@ -705,6 +740,12 @@ fn scheduler() -> Option<&'static Scheduler> {
             wake = if wake_one() { "one per read" } else { "all" },
             "dstorage: workers (VICTORY_DSTORAGE_WORKERS, _PRIORITY, _ORDER, _WAKE)"
         );
+        let admission = if decode_admission() {
+            format!("on: at most {} of {} workers on the background class", admission_workers(workers), workers)
+        } else {
+            "off: today's admission".to_string()
+        };
+        tracing::info!(admission = %admission, "dstorage: decode admission (VICTORY_DECODE_ADMISSION)");
         victory_gpu::overlay::feed::set_file_reads(file_reads);
     });
     Some(scheduler)
@@ -839,13 +880,28 @@ pub(crate) mod stream_log {
     }
 }
 
-/// What the 5-second line (`Lanes::count`) says of the batches, kept always
-/// (a few atomics a batch): from a status entry's enqueue to its write, of
+/// What the 5-second line (`Lanes::count`) says: of the batches, kept always
+/// (a few atomics a batch) — from a status entry's enqueue to its write, of
 /// those held back for the page-mapping copies asked before them
 /// (`VICTORY_ASYNC_ALIAS`, `Lane::flush`) how long, and from the write to
 /// the title's first look that found it (`is_complete`: the title polls; a
 /// batch it has not seen done keeps its pages marked busy and its job list
-/// unretired, which holds up the next list that touches them).
+/// unretired, which holds up the next list that touches them) — and, by
+/// priority class, the age of a request at each stage of its decode
+/// (`decode_line`): enqueue -> submit (the title still builds the batch:
+/// maps its pages, fills their lists), submit -> start (queued for a
+/// worker), start -> end (reading and decoding), and its worker time.
+///
+/// The comparison the admission question needs is in the same line: for each
+/// class, the age from a batch's enqueue to the title's first ask about its
+/// completion entry, and how many of those asks found the batch still
+/// decoding. An ask after the write is a deadline met (decode was ahead of
+/// its consumer; its workers were busy on work nobody had to wait for yet),
+/// an ask before it is decode on the consumer's critical path, which the
+/// queue age and the decode time then split between admission and the
+/// decoder. The GPU's first use of the decoded bytes follows the first ask
+/// and is not visible from here (no call of the GPU side's comes back into
+/// this module), so the ask is the last stage timed — `research/decode-admission.md`.
 pub(crate) mod counts {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -856,11 +912,48 @@ pub(crate) mod counts {
         EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
     }
 
+    /// The priority classes ([`super::Lane::class`]), lowest first.
+    pub(crate) const CLASSES: usize = 3;
+    pub(crate) const CLASS_NAMES: [&str; CLASSES] = ["low", "normal", "high"];
+    /// The class of a queue whose entries were never submitted (and of an
+    /// array's entries before its batch is): normal.
+    pub(crate) const NORMAL: usize = 1;
+
     /// How many, microseconds in all, the longest.
     type Timed = [AtomicU64; 3];
-    static WRITTEN: Timed = [const { AtomicU64::new(0) }; 3];
-    static HELD: Timed = [const { AtomicU64::new(0) }; 3];
-    static SEEN: Timed = [const { AtomicU64::new(0) }; 3];
+    static WRITTEN: [Timed; CLASSES] = [const { [const { AtomicU64::new(0) }; 3] }; CLASSES];
+    /// The same ages as `WRITTEN`, kept again per class for
+    /// [`decode_line`] (`line` reports their totals only).
+    static COMPLETED: [Timed; CLASSES] = [const { [const { AtomicU64::new(0) }; 3] }; CLASSES];
+    static HELD: [Timed; CLASSES] = [const { [const { AtomicU64::new(0) }; 3] }; CLASSES];
+    static SEEN: [Timed; CLASSES] = [const { [const { AtomicU64::new(0) }; 3] }; CLASSES];
+    /// A request's age before its decode starts: enqueue -> submit, and
+    /// submit -> start; and the decode itself, start -> end.
+    static BUILD: [Timed; CLASSES] = [const { [const { AtomicU64::new(0) }; 3] }; CLASSES];
+    static QUEUED: [Timed; CLASSES] = [const { [const { AtomicU64::new(0) }; 3] }; CLASSES];
+    static DECODED: [Timed; CLASSES] = [const { [const { AtomicU64::new(0) }; 3] }; CLASSES];
+    /// Worker microseconds spent decoding, by class.
+    static WORKED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+    /// A batch's enqueue -> the title's first look at its completion entry.
+    static FIRST_LOOK: [Timed; CLASSES] = [const { [const { AtomicU64::new(0) }; 3] }; CLASSES];
+    /// The first looks that found their batch still decoding, by class.
+    static FIRST_PENDING: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+    /// The window ([`decode_line`]) of the last first look that found its
+    /// batch still decoding: the decode-admission cap stays off for the rest
+    /// of that window ([`late_ask_in_window`]).
+    static LATE_WINDOW: AtomicU64 = AtomicU64::new(0);
+    /// Counts the windows [`decode_line`] takes, so a late ask is tied to the
+    /// window it happened in (1: before the first line).
+    static WINDOW: AtomicU64 = AtomicU64::new(1);
+    /// Since the last [`decode_line`]: background starts the decode-admission
+    /// cap held back, and reads that waited for a slot (once each).
+    static ADMISSION_HELD: AtomicU64 = AtomicU64::new(0);
+    static ADMISSION_WAITED: AtomicU64 = AtomicU64::new(0);
+
+    /// `class` as an index into the per-class arrays.
+    fn class_of(class: usize) -> usize {
+        class.min(CLASSES - 1)
+    }
 
     fn add(timed: &Timed, us: u64) {
         timed[0].fetch_add(1, Relaxed);
@@ -869,17 +962,152 @@ pub(crate) mod counts {
     }
 
     /// A status entry written `us` after its enqueue, `held` of it waiting
-    /// for page-mapping copies.
-    pub(crate) fn written(us: u64, held: Option<u64>) {
-        add(&WRITTEN, us);
+    /// for page-mapping copies, on the queue of `class`.
+    pub(crate) fn written(us: u64, held: Option<u64>, class: usize) {
+        let class = class_of(class);
+        add(&WRITTEN[class], us);
+        add(&COMPLETED[class], us);
         if let Some(held) = held {
-            add(&HELD, held);
+            add(&HELD[class], held);
         }
     }
 
-    /// The title found an entry done `us` after it was written.
-    pub(crate) fn seen(us: u64) {
-        add(&SEEN, us);
+    /// The title found an entry done `us` after it was written, on the queue
+    /// of `class`.
+    pub(crate) fn seen(us: u64, class: usize) {
+        add(&SEEN[class_of(class)], us);
+    }
+
+    /// A request's stages ([`stages`]; microseconds, 0 when a timestamp was
+    /// not taken), attributed to `class`, and its decoding worker time.
+    pub(crate) fn request(class: usize, enqueued_us: u64, submitted_us: u64, started_us: u64, ended_us: u64) {
+        let (build, queued, decoded) = stages(enqueued_us, submitted_us, started_us, ended_us);
+        let class = class_of(class);
+        add(&BUILD[class], build);
+        add(&QUEUED[class], queued);
+        add(&DECODED[class], decoded);
+        WORKED[class].fetch_add(decoded, Relaxed);
+    }
+
+    /// The title's first look at a batch's completion entry, `us` after its
+    /// enqueue; `done` false when it found the batch still decoding (the
+    /// consumer asked before every request of it had finished).
+    pub(crate) fn first_look(class: usize, us: u64, done: bool) {
+        add(&FIRST_LOOK[class_of(class)], us);
+        if !done {
+            FIRST_PENDING[class_of(class)].fetch_add(1, Relaxed);
+            LATE_WINDOW.store(WINDOW.load(Relaxed), Relaxed);
+        }
+    }
+
+    /// The decode-admission cap's held-back start, and a read that waited for
+    /// an admission slot (once each; [`decode_line`] prints and clears them).
+    pub(crate) fn admission_held_back() {
+        ADMISSION_HELD.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn admission_waited() {
+        ADMISSION_WAITED.fetch_add(1, Relaxed);
+    }
+
+    /// The decode-admission counters since the last taking, and clear them.
+    pub(crate) fn admission_take() -> (u64, u64) {
+        (ADMISSION_HELD.swap(0, Relaxed), ADMISSION_WAITED.swap(0, Relaxed))
+    }
+
+    /// Whether the title's consumer asked about a completion entry within the
+    /// last second ([`looked`], called from `is_complete`). While it does not,
+    /// nothing is waiting on the decode and the admission cap stays off.
+    pub(crate) fn title_active() -> bool {
+        /// A frame's worth of polls, generously: the title polls once or twice
+        /// a frame, and a long frame must not be read as "not rendering".
+        const ACTIVE_US: u64 = 1_000_000;
+        let last = LOOKS[3].load(Relaxed);
+        last != 0 && now_us().saturating_sub(last) < ACTIVE_US
+    }
+
+    /// Whether a first ask in the current counters window found its batch
+    /// still decoding: the decode was on the consumer's critical path
+    /// (`first_look`), so admission must not be lowered for the rest of it.
+    pub(crate) fn late_ask_in_window() -> bool {
+        LATE_WINDOW.load(Relaxed) == WINDOW.load(Relaxed)
+    }
+
+    /// The counters [`deadlines_met`] reads, live (not swapped by a line),
+    /// summed over the classes, for this window.
+    pub(crate) struct Ages {
+        /// The title's first asks, and their age from the batch's enqueue.
+        pub(crate) asks: u64,
+        pub(crate) first_us: u64,
+        /// Those that found the batch still decoding.
+        pub(crate) pending: u64,
+        /// Batches completed, and their age from the enqueue.
+        pub(crate) completed: u64,
+        pub(crate) completed_us: u64,
+        /// Reads that started, their time waiting for a worker
+        /// (submit -> start), and their time decoding (start -> end).
+        pub(crate) queued: u64,
+        pub(crate) queued_us: u64,
+        pub(crate) decoded: u64,
+        pub(crate) decoded_us: u64,
+    }
+
+    impl Ages {
+        /// The counters as they are now, this window.
+        pub(crate) fn now() -> Ages {
+            let mut ages =
+                Ages { asks: 0, first_us: 0, pending: 0, completed: 0, completed_us: 0, queued: 0, queued_us: 0, decoded: 0, decoded_us: 0 };
+            for class in 0..CLASSES {
+                ages.asks += FIRST_LOOK[class][0].load(Relaxed);
+                ages.first_us += FIRST_LOOK[class][1].load(Relaxed);
+                ages.pending += FIRST_PENDING[class].load(Relaxed);
+                ages.completed += COMPLETED[class][0].load(Relaxed);
+                ages.completed_us += COMPLETED[class][1].load(Relaxed);
+                ages.queued += QUEUED[class][0].load(Relaxed);
+                ages.queued_us += QUEUED[class][1].load(Relaxed);
+                ages.decoded += DECODED[class][0].load(Relaxed);
+                ages.decoded_us += DECODED[class][1].load(Relaxed);
+            }
+            ages
+        }
+    }
+
+    /// The admission decision the counters feed (`decode_line`'s table): the
+    /// decode keeps ahead of its first ask. `None` when this window has too
+    /// few samples for a verdict; the caller then keeps today's admission.
+    ///
+    /// Deadlines met means: enough first asks, at most a few percent of them
+    /// found the batch still decoding, their mean age is at or after the mean
+    /// completion age (the title asked after the batch was done), and a
+    /// request's mean wait for a worker (submit -> start) is below its mean
+    /// decode (start -> end): the workers, not the queue, are where the
+    /// decode's time goes, so the consumer is not waiting on the queue.
+    pub(crate) fn deadlines_met(ages: &Ages) -> Option<bool> {
+        /// Enough first asks for a verdict: about one batch's worth.
+        const MIN_ASKS: u64 = 8;
+        /// "At most a few percent" (`research/decode-admission.md`): 5%.
+        const MAX_PENDING: u64 = 20;
+        if ages.asks < MIN_ASKS || ages.completed == 0 || ages.queued == 0 || ages.decoded == 0 {
+            return None;
+        }
+        // Cross-multiplied means (us times counts, well inside u64).
+        let after_completion = ages.first_us * ages.completed >= ages.completed_us * ages.asks;
+        let short_queue = ages.queued_us * ages.decoded < ages.decoded_us * ages.queued;
+        let few_pending = ages.pending * MAX_PENDING <= ages.asks;
+        Some(after_completion && short_queue && few_pending)
+    }
+
+    /// How long a request was enqueued (`enqueued_us`), submitted
+    /// (`submitted_us`) and running (`started_us` -> `ended_us`), in
+    /// microseconds: enqueue -> submit (the title still builds the batch:
+    /// maps its pages, fills their lists), submit -> start (queued for a
+    /// worker), start -> end (reading and decoding).
+    pub(crate) fn stages(enqueued_us: u64, submitted_us: u64, started_us: u64, ended_us: u64) -> (u64, u64, u64) {
+        (
+            submitted_us.saturating_sub(enqueued_us),
+            started_us.saturating_sub(submitted_us),
+            ended_us.saturating_sub(started_us),
+        )
     }
 
     /// The title's looks ([`super::is_complete`]): all, and those that found
@@ -905,29 +1133,94 @@ pub(crate) mod counts {
         EARLY[usize::from(!early)].fetch_add(1, Relaxed);
     }
 
-    /// How many, their mean and the longest in ms, since the last taking.
-    fn take(timed: &Timed) -> (u64, f64, f64) {
-        let n = timed[0].swap(0, Relaxed);
-        let sum = timed[1].swap(0, Relaxed);
-        let max = timed[2].swap(0, Relaxed);
-        (n, sum as f64 / n.max(1) as f64 / 1000.0, max as f64 / 1000.0)
+    /// One class's count, total and longest in microseconds, since the last
+    /// taking.
+    fn take_one(timed: &Timed) -> (u64, u64, u64) {
+        let [n, sum, max] = timed.each_ref().map(|a| a.swap(0, Relaxed));
+        (n, sum, max)
+    }
+
+    /// All classes' count, total and longest in microseconds, since the last
+    /// taking.
+    fn take_all(timed: &[Timed; CLASSES]) -> (u64, u64, u64) {
+        timed.iter().fold((0, 0, 0), |(n, sum, max), timed| {
+            let (a, b, c) = take_one(timed);
+            (n + a, sum + b, max.max(c))
+        })
+    }
+
+    /// A mean of microseconds to milliseconds.
+    fn mean_ms(n: u64, sum: u64) -> f64 {
+        sum as f64 / n.max(1) as f64 / 1000.0
     }
 
     /// The three, said and started again.
     pub(crate) fn line() -> String {
-        let (w, w_mean, w_max) = take(&WRITTEN);
-        let (h, h_mean, h_max) = take(&HELD);
-        let (s, s_mean, s_max) = take(&SEEN);
+        let (w, w_sum, w_max) = take_all(&WRITTEN);
+        let (h, h_sum, h_max) = take_all(&HELD);
+        let (s, s_sum, s_max) = take_all(&SEEN);
         let early = EARLY[0].swap(0, Relaxed);
         format!(
-            "{w} status entries written {w_mean:.1} ms after their enqueue on average (longest {w_max:.0}); \
+            "{w} status entries written {:.1} ms after their enqueue on average (longest {:.0}); \
              {early} of them before copies asked earlier were done, not theirs (VICTORY_ALIAS_PRECISE); \
-             {h} of them held for page-mapping copies {h_mean:.1} ms on average (longest {h_max:.0}); \
-             the title found {s} done {s_mean:.1} ms after their write on average (longest {s_max:.0}); \
+             {h} of them held for page-mapping copies {:.1} ms on average (longest {:.0}); \
+             the title found {s} done {:.1} ms after their write on average (longest {:.0}); \
              it looked {} times, {} of them at one not done, the longest time without a look {:.0} ms",
+            mean_ms(w, w_sum),
+            w_max as f64 / 1000.0,
+            mean_ms(h, h_sum),
+            h_max as f64 / 1000.0,
+            mean_ms(s, s_sum),
+            s_max as f64 / 1000.0,
             LOOKS[0].swap(0, Relaxed),
             LOOKS[1].swap(0, Relaxed),
             LOOKS[2].swap(0, Relaxed) as f64 / 1000.0,
+        )
+    }
+
+    /// The 5-second line's per-class decode ages and worker time, and the
+    /// comparison the admission question is decided on: the age from a
+    /// batch's enqueue to the title's first ask about its completion entry,
+    /// and how many asks found the batch still decoding. `seconds`: how long
+    /// the line covers, for the worker time. Also prints how often the
+    /// decode-admission cap held a background start back and how many reads
+    /// waited for a slot, then starts a new window (a late ask from before it
+    /// no longer holds the cap off).
+    pub(crate) fn decode_line(seconds: f64) -> String {
+        WINDOW.fetch_add(1, Relaxed);
+        let each: Vec<String> = (0..CLASSES)
+            .map(|class| {
+                let (n, build_sum, build_max) = take_one(&BUILD[class]);
+                let (q, queued_sum, queued_max) = take_one(&QUEUED[class]);
+                let (d, decoded_sum, decoded_max) = take_one(&DECODED[class]);
+                let worked = WORKED[class].swap(0, Relaxed) as f64 / 1e6;
+                let (c, completed_sum, completed_max) = take_one(&COMPLETED[class]);
+                let (f, first_sum, first_max) = take_one(&FIRST_LOOK[class]);
+                let pending = FIRST_PENDING[class].swap(0, Relaxed);
+                format!(
+                    "{}: {n} reads, {:.1} ms from enqueue to submit (longest {:.0}), {:.1} ms queued for a worker (longest {:.0}), \
+                     {:.1} ms decoding (longest {:.0}), {:.2} workers' time; batches completed {:.1} ms after their enqueue (longest {:.0}); \
+                     the title first asked {:.1} ms after a batch's enqueue (longest {:.0}), {pending} of {f} asks found it still decoding",
+                    CLASS_NAMES[class],
+                    mean_ms(n, build_sum),
+                    build_max as f64 / 1000.0,
+                    mean_ms(q, queued_sum),
+                    queued_max as f64 / 1000.0,
+                    mean_ms(d, decoded_sum),
+                    decoded_max as f64 / 1000.0,
+                    worked / seconds.max(0.001),
+                    mean_ms(c, completed_sum),
+                    completed_max as f64 / 1000.0,
+                    mean_ms(f, first_sum),
+                    first_max as f64 / 1000.0,
+                )
+            })
+            .collect();
+        let (held, waited) = admission_take();
+        format!(
+            "decode age to the title's first ask, by priority: {}; decode admission (VICTORY_DECODE_ADMISSION): \
+             {held} background starts held back, {waited} reads waited for a slot",
+            each.join("; ")
         )
     }
 }
@@ -1007,6 +1300,76 @@ fn wake(scheduler: &Scheduler, reads: usize) {
     }
 }
 
+/// `VICTORY_DECODE_ADMISSION`: cap how many workers run the background
+/// (lowest priority) class's reads while the title renders and the decode's
+/// counters say it is ahead of its first ask. `0`/`off`/`false`/`no`: today's
+/// admission, unchanged. Default on (`proposal.md` T1, #452's counters).
+///
+/// Why: the decode is the console's hardware decompressor here; on the PC it
+/// is one worker thread per logical processor, and when streaming saturates
+/// them the title's own submit and render threads share the machine with
+/// them. #452's counters show whether that streaming is ahead of the title's
+/// first ask (deadlines met). If it is, running fewer background reads at once
+/// leaves cores to the title without delaying anything the title waits for;
+/// if a first ask then finds its batch still decoding, the cap is lifted for
+/// that window before it can slow the title down.
+fn decode_admission() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| admission_switch(std::env::var("VICTORY_DECODE_ADMISSION").ok().as_deref()))
+}
+
+/// [`decode_admission`]'s parse: on unless the value says off.
+fn admission_switch(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0" | "off" | "false" | "no"))
+}
+
+/// Concurrent background reads allowed when the cap is in force: half the
+/// pool (at least one), so the title's threads keep the other half's worth of
+/// cores. The decoder is unchanged; only how many of the workers it may run
+/// on at once.
+fn admission_workers(workers: usize) -> usize {
+    (workers / 2).max(1)
+}
+
+/// [`admission_workers`] of this run's pool, fixed when first asked (the pool
+/// is sized when its workers start).
+fn admission_pool_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| admission_workers(workers()))
+}
+
+/// The admission cap in force now: 0 (today's admission), or how many
+/// background reads may run at once. Only when the switch is on, the title's
+/// consumer is asking (it polled within the last second), this window has no
+/// first ask that found a batch still decoding, and #452's counters say the
+/// decode is ahead of its first ask ([`counts::deadlines_met`]).
+fn decode_admission_cap() -> usize {
+    #[cfg(test)]
+    let (active, late, met) = {
+        // The counters below are process-wide, and the unit tests run in
+        // parallel in one process: their counters are not a title run's, so
+        // the tests keep today's admission in `start` and exercise the cap
+        // through `Lanes::start_with` and the decision through `cap_for`.
+        let _ = (counts::title_active(), counts::late_ask_in_window(), counts::Ages::now(), counts::deadlines_met(&counts::Ages::now()));
+        (false, false, None)
+    };
+    #[cfg(not(test))]
+    let (active, late, met) = (
+        counts::title_active(),
+        counts::late_ask_in_window(),
+        counts::deadlines_met(&counts::Ages::now()),
+    );
+    cap_for(decode_admission(), active, late, met, admission_pool_cap())
+}
+
+/// [`decode_admission_cap`]'s decision, from its inputs ([`decode_admission`]).
+fn cap_for(on: bool, active: bool, late: bool, met: Option<bool>, workers: usize) -> usize {
+    if !on || !active || late || met != Some(true) {
+        return 0;
+    }
+    admission_workers(workers)
+}
+
 /// What a read is thought to cost a worker, in nanoseconds, for the order of
 /// a batch's reads ([`order_oldest`]): its read (about 2 ns a byte, between a
 /// read from the host's file cache and one from the disk, `read_bench`) and
@@ -1055,10 +1418,14 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         let started = std::time::Instant::now();
+        // The request's age is counted by stage (`counts::decode_line`):
+        // here is its decode start, below its end.
+        let started_us = counts::now_us();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
         READ_NS.set(0);
         let result = execute(&job.request);
+        let ended_us = counts::now_us();
         BUSY_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let read_ns = READ_NS.get();
         reading.end();
@@ -1069,7 +1436,7 @@ fn work(scheduler: &'static Scheduler) {
         }
         lanes = scheduler.lock();
         lanes.finish(&job, result);
-        lanes.count(&job, started, read_ns);
+        lanes.count(&job, started, read_ns, started_us, ended_us);
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
@@ -1099,9 +1466,10 @@ impl Lanes {
         }
     }
 
-    /// Counts a finished request (`read_ns` of it reading its file); every
-    /// 5 s a debug line sums them up.
-    fn count(&mut self, job: &Job, started: std::time::Instant, read_ns: u64) {
+    /// Counts a finished request (`read_ns` of it reading its file, and its
+    /// age at decode start and end); every 5 s a debug line sums them up.
+    fn count(&mut self, job: &Job, started: std::time::Instant, read_ns: u64, started_us: u64, ended_us: u64) {
+        counts::request(job.note.class, job.note.enqueued_us, job.note.submitted_us, started_us, ended_us);
         let (requests, bytes, busy) = &mut self.done;
         *requests += 1;
         *bytes += u64::from(job.request.destination_size);
@@ -1117,6 +1485,9 @@ impl Lanes {
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
         if elapsed.as_secs() >= 5 {
+            // Before `decode_line` takes its counters: the admission verdict
+            // is read from the window that is about to be reported.
+            let admission = decode_admission_cap();
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let running: usize = self.lanes.values().map(|l| l.running.len()).sum();
             let statuses: usize = self.lanes.values().map(|l| l.statuses.len()).sum();
@@ -1139,6 +1510,8 @@ impl Lanes {
                 running,
                 statuses_unwritten = statuses,
                 batches = %counts::line(),
+                decode = %counts::decode_line(elapsed.as_secs_f64()),
+                decode_admission = admission,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
                 reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
@@ -1162,11 +1535,45 @@ impl Lanes {
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes (with [`order_oldest`]: its
     /// lane with the oldest submitted batch), if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// has room for it (or nothing else holds any), under the decode-admission
+    /// cap ([`decode_admission_cap`]).
     fn start(&mut self) -> Option<Job> {
+        self.start_with(decode_admission_cap())
+    }
+
+    /// [`Lanes::start`], with the decode-admission cap given (`cap`: how many
+    /// background-class reads may run at once; 0: today's admission). This is
+    /// how the two arms are tested, without the process-wide counters.
+    fn start_with(&mut self, cap: usize) -> Option<Job> {
         self.tick();
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
+        let (_, mut class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
+        // The decode-admission cap ([`decode_admission_cap`]): while it is in
+        // force, at most `cap` reads of the background (lowest priority) class
+        // may run at once. A start the round robin would give to that class
+        // goes to the next class with work instead, and only when there is
+        // none does a worker wait (the finish side wakes it, `starved`). The
+        // title's higher classes keep today's admission, and within a class
+        // nothing changes.
+        if cap > 0
+            && let Some(background) = busy().map(|(_, l)| l.class).min()
+            && class == background
+            && self.running_in_class(background) >= cap
+        {
+            match busy()
+                .filter(|(_, l)| l.class != background)
+                .map(|(_, l)| (self.clock[l.class], l.class))
+                .min()
+            {
+                Some((_, other)) => class = other,
+                None => {
+                    counts::admission_held_back();
+                    self.hold_back(background);
+                    self.starved = true;
+                    return None;
+                }
+            }
+        }
         // A lane's first read is of its oldest batch, whose reads all lie
         // between that batch's submit and the next ([`Lanes::submit`]), so
         // the first reads' numbers order the lanes' oldest batches.
@@ -1221,6 +1628,25 @@ impl Lanes {
             note,
             staging,
         })
+    }
+
+    /// Reads of `class` running now.
+    fn running_in_class(&self, class: usize) -> usize {
+        self.lanes.values().filter(|l| l.class == class).map(|l| l.running.len()).sum()
+    }
+
+    /// A background start was held back by the decode-admission cap: count
+    /// it, and count the reads that now wait for a slot (each once: the front
+    /// read of every background lane, the next ones in line).
+    fn hold_back(&mut self, background: usize) {
+        for lane in self.lanes.values_mut().filter(|l| l.class == background) {
+            if let Some((_, read)) = lane.reads.front_mut()
+                && !read.note.waited
+            {
+                read.note.waited = true;
+                counts::admission_waited();
+            }
+        }
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
@@ -1280,10 +1706,13 @@ impl Lanes {
             self.next_seq += 1;
             match command {
                 Command::Read(mut read) => {
-                    read.note.submitted(&read.request, early);
+                    read.note.submitted(&read.request, early, class);
                     lane.reads.push_back((seq, read));
                 }
                 Command::Status(status) => {
+                    // For the per-class counters of the first look
+                    // (`is_complete`), set before the entry is written.
+                    status.class_at().store(class as u8, Ordering::Relaxed);
                     costliest_first(&mut lane.reads, batch);
                     batch = lane.reads.len();
                     lane.statuses.push_back((seq, status));
@@ -1358,7 +1787,11 @@ impl Lane {
             if !super::xmem::streaming_1155() {
                 counts::early(status.aliases > super::xmem::aliases_done());
             }
-            counts::written(now_us.saturating_sub(status.enqueued_us), (status.held_us != 0).then(|| now_us.saturating_sub(status.held_us)));
+            counts::written(
+                now_us.saturating_sub(status.enqueued_us),
+                (status.held_us != 0).then(|| now_us.saturating_sub(status.held_us)),
+                self.class,
+            );
             status.written_us().store(now_us, Ordering::Relaxed);
             let later = self.failures.split_off(&seq);
             let first = std::mem::replace(&mut self.failures, later)
@@ -1474,9 +1907,10 @@ fn trace() -> u8 {
 }
 
 /// When a request was enqueued and submitted, and what its page list held
-/// then (a hash; 0 without a list). Only filled in for the trace, but for
-/// `early`.
-#[derive(Clone, Copy, Default)]
+/// then (a hash; 0 without a list). The instants are filled in only for the
+/// trace and the log; the microsecond ages are always taken (for
+/// [`counts::decode_line`], the decode's age by stage and class).
+#[derive(Clone, Copy)]
 struct Note {
     enqueued: Option<std::time::Instant>,
     at_enqueue: u64,
@@ -1484,23 +1918,50 @@ struct Note {
     at_submit: u64,
     /// Started before the title's submit.
     early: bool,
+    /// When it was enqueued and submitted ([`counts::now_us`]), always.
+    enqueued_us: u64,
+    submitted_us: u64,
+    /// Its queue's priority class ([`Lane::class`]).
+    class: usize,
+    /// The decode-admission cap held this read back at least once
+    /// ([`Lanes::hold_back`], counted once per read).
+    waited: bool,
+}
+
+impl Default for Note {
+    fn default() -> Note {
+        Note {
+            enqueued: None,
+            at_enqueue: 0,
+            submitted: None,
+            at_submit: 0,
+            early: false,
+            enqueued_us: 0,
+            submitted_us: 0,
+            class: counts::NORMAL,
+            waited: false,
+        }
+    }
 }
 
 impl Note {
     fn enqueued(request: &Request) -> Note {
+        let mut note = Note { enqueued_us: counts::now_us(), ..Note::default() };
         match trace() {
-            0 if stream_log::on() => Note { enqueued: Some(std::time::Instant::now()), ..Note::default() },
-            0 => Note::default(),
-            _ => Note {
-                enqueued: Some(std::time::Instant::now()),
-                at_enqueue: list_hash(request),
-                ..Note::default()
-            },
+            0 if stream_log::on() => note.enqueued = Some(std::time::Instant::now()),
+            0 => {}
+            _ => {
+                note.enqueued = Some(std::time::Instant::now());
+                note.at_enqueue = list_hash(request);
+            }
         }
+        note
     }
 
-    fn submitted(&mut self, request: &Request, early: bool) {
+    fn submitted(&mut self, request: &Request, early: bool, class: usize) {
         self.early = early;
+        self.class = class;
+        self.submitted_us = counts::now_us();
         if trace() > 0 || stream_log::on() {
             self.submitted = Some(std::time::Instant::now());
         }
@@ -1694,6 +2155,12 @@ impl Status {
         // SAFETY: as above.
         &unsafe { &*self.array }.state.written_us[self.index as usize]
     }
+
+    /// The class slot of its array's entry, for `is_complete`'s counters.
+    fn class_at(&self) -> &AtomicU8 {
+        // SAFETY: as above.
+        &unsafe { &*self.array }.state.class[self.index as usize]
+    }
 }
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
@@ -1709,10 +2176,10 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     let _doing = crate::title_pump::doing(crate::title_pump::Doing::Enqueue);
     // SAFETY: the title passes an array we created (null tolerated).
-    let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
+    let Some(state) = (unsafe { array.as_ref() }).map(|a| &a.state) else {
         return;
     };
-    let Some(entry) = entries.get(index as usize) else {
+    let Some(entry) = state.entries.get(index as usize) else {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
     };
@@ -1723,6 +2190,9 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     // (Every copy asked before it on the streaming path of 11:55.)
     let need = if super::xmem::streaming_1155() { None } else { super::xmem::status_needs() };
     let enqueued_us = counts::now_us();
+    // For the age at the title's first look (`is_complete`); before the
+    // entry's write, so a look that finds it done sees it.
+    state.enqueued_us[index as usize].store(enqueued_us, Ordering::Relaxed);
     queue(this, Command::Status(Status { array, index, enqueued, aliases, need, enqueued_us, held_us: 0 }));
 }
 
@@ -2342,6 +2812,276 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+/// The decode-admission instrumentation ([`counts::decode_line`]): the ages
+/// it takes, and the class stamping that files them under the right class.
+/// In this file, not the sibling suite, because the slice instruments this
+/// module only.
+#[cfg(test)]
+mod decode_admission_tests {
+    use super::*;
+
+    fn lanes() -> Lanes {
+        Lanes {
+            lanes: HashMap::new(),
+            next_id: 0,
+            next_seq: 0,
+            staged: 0,
+            staging: STAGING,
+            starved: false,
+            clock: [0; 3],
+            now: 0,
+            lane_now: [0; 3],
+            done: Default::default(),
+            refused: 0,
+            queued_idle_us: 0,
+            starved_us: 0,
+            ticked: None,
+            starved_since: None,
+            bcpack: Default::default(),
+            since: None,
+            oldest: false,
+            longest: None,
+        }
+    }
+
+    fn request() -> Request {
+        Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            page_offset: 0,
+            destination_size: 16,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 16,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    fn status_array(capacity: u32) -> *mut Instance<StatusArray> {
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let hr = create_status_array(std::ptr::null(), capacity, std::ptr::null(), std::ptr::null(), &mut out);
+        assert_eq!(hr, S_OK);
+        out.cast()
+    }
+
+    /// The admission counters are process-wide; the tests that assert on them
+    /// (and the line that takes them) run one at a time.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A lane of `priority` (`Lane::new`) with `reads` submitted reads.
+    fn lane(lanes: &mut Lanes, id: u64, priority: i8, reads: usize) {
+        lanes.lanes.insert(id, Lane::new(priority, 8));
+        for _ in 0..reads {
+            let note = Note::default();
+            lanes.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Read(Read { request: request(), note }));
+        }
+        lanes.submit(id, false);
+    }
+
+    /// The counters the admission decision reads, with the numbers the cases
+    /// below change: deadlines met as they are.
+    fn ages() -> counts::Ages {
+        counts::Ages {
+            asks: 100,
+            first_us: 2_000,     // 20 ms mean age at the title's first ask
+            pending: 1,          // 1 % found the batch still decoding
+            completed: 100,
+            completed_us: 1_000, // 10 ms mean completion
+            queued: 100,
+            queued_us: 1_000,    // 10 ms mean wait for a worker
+            decoded: 100,
+            decoded_us: 5_000,   // 50 ms mean decode
+        }
+    }
+
+    #[test]
+    fn a_requests_stages_are_its_age_at_submit_start_and_end() {
+        assert_eq!(counts::stages(10, 20, 35, 90), (10, 15, 55));
+        assert_eq!(counts::stages(0, 0, 0, 0), (0, 0, 0));
+        assert_eq!(counts::stages(500, 100, 50, 10), (0, 0, 0), "out of order cannot go back");
+    }
+
+    #[test]
+    fn a_submitted_read_and_batch_are_stamped_with_their_queue_class() {
+        let mut lanes = lanes();
+        lanes.lanes.insert(0, Lane::new(-1, 8)); // low
+        lanes.lanes.insert(1, Lane::new(1, 8)); // high
+        let request = request();
+        let note = Note::enqueued(&request);
+        assert!(note.enqueued_us > 0, "the enqueue is timed always");
+        assert_eq!(note.class, counts::NORMAL, "the class before its submit");
+        lanes.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Read(Read { request, note }));
+        let array = status_array(2);
+        add_ref_instance(array);
+        // As `enqueue_status` does: the array's enqueue time, before the
+        // entry's write.
+        // SAFETY: an array we created and hold.
+        unsafe { (*array).state.enqueued_us[0].store(counts::now_us(), Ordering::Relaxed) };
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Status(Status {
+            array,
+            index: 0,
+            enqueued: 0,
+            aliases: 0,
+            need: None,
+            enqueued_us: counts::now_us(),
+            held_us: 0,
+        }));
+        lanes.submit(0, false);
+        lanes.submit(1, false);
+        let job = lanes.start().unwrap();
+        assert_eq!(job.lane, 0);
+        assert_eq!(job.note.class, 0, "the low queue's class");
+        assert!(job.note.submitted_us >= job.note.enqueued_us);
+        // SAFETY: an array we created and hold.
+        let state = unsafe { &(*array).state };
+        assert_eq!(state.class[0].load(Ordering::Relaxed), 2, "the high queue's class");
+        assert!(state.enqueued_us[0].load(Ordering::Relaxed) > 0, "the batch's enqueue is timed");
+        lanes.finish(&job, Ok(()));
+        release::<StatusArray>(array);
+    }
+
+    #[test]
+    fn the_titles_first_look_is_timed_once_into_its_class() {
+        let array = status_array(2);
+        // SAFETY: an array we created and hold; entry 0 pending, as after
+        // `enqueue_status`.
+        unsafe {
+            (*array).state.entries[0].store(E_PENDING, Ordering::Release);
+            (*array).state.enqueued_us[0].store(counts::now_us(), Ordering::Relaxed);
+        }
+        assert!(!is_complete(array, 0));
+        // SAFETY: as above.
+        let state = unsafe { &(*array).state };
+        let first = state.first_look_us[0].load(Ordering::Relaxed);
+        assert!(first > 0, "the first ask is timed though the entry is not done");
+        assert!(!is_complete(array, 0));
+        assert_eq!(state.first_look_us[0].load(Ordering::Relaxed), first, "later looks do not move it");
+        release::<StatusArray>(array);
+    }
+
+    #[test]
+    fn the_decode_admission_switch_is_on_unless_set_to_zero() {
+        assert!(admission_switch(None), "unset: on by default");
+        assert!(admission_switch(Some("1")), "on");
+        assert!(admission_switch(Some("on")));
+        for off in ["0", "off", "false", "no", " off "] {
+            assert!(!admission_switch(Some(off)), "{off:?} is off");
+        }
+        assert_eq!(
+            decode_admission(),
+            admission_switch(std::env::var("VICTORY_DECODE_ADMISSION").ok().as_deref()),
+            "the switch read is this parse"
+        );
+    }
+
+    #[test]
+    fn the_cap_is_half_the_workers_at_least_one() {
+        assert_eq!(admission_workers(0), 1);
+        assert_eq!(admission_workers(1), 1);
+        assert_eq!(admission_workers(2), 1);
+        assert_eq!(admission_workers(3), 1);
+        assert_eq!(admission_workers(4), 2);
+        assert_eq!(admission_workers(24), 12);
+    }
+
+    #[test]
+    fn the_cap_needs_the_switch_activity_deadlines_and_no_late_ask() {
+        assert_eq!(cap_for(true, true, false, Some(true), 24), 12, "all inputs: capped");
+        assert_eq!(cap_for(false, true, false, Some(true), 24), 0, "switch off: today's admission");
+        assert_eq!(cap_for(true, false, false, Some(true), 24), 0, "the title is not asking: full admission");
+        assert_eq!(cap_for(true, true, true, Some(true), 24), 0, "a late ask this window lifts it");
+        assert_eq!(cap_for(true, true, false, None, 24), 0, "too few samples: unchanged");
+        assert_eq!(cap_for(true, true, false, Some(false), 24), 0, "deadline missed: unchanged");
+    }
+
+    #[test]
+    fn deadlines_are_met_only_when_asks_follow_completion_and_the_queue_is_short() {
+        assert_eq!(counts::deadlines_met(&ages()), Some(true));
+        let mut few = ages();
+        few.asks = 7;
+        assert_eq!(counts::deadlines_met(&few), None, "too few first asks for a verdict");
+        let mut pending = ages();
+        pending.pending = 6;
+        assert_eq!(counts::deadlines_met(&pending), Some(false), "6 % of first asks found the batch decoding");
+        let mut early = ages();
+        early.first_us = 500; // 5 ms mean: the title asked before the batch was done
+        assert_eq!(counts::deadlines_met(&early), Some(false), "the title asked before completion");
+        let mut queued = ages();
+        queued.queued_us = 5_000; // mean queue age 50 ms == mean decode time
+        assert_eq!(counts::deadlines_met(&queued), Some(false), "the queue age is not under the decode time");
+        let mut no_completed = ages();
+        no_completed.completed = 0;
+        assert_eq!(counts::deadlines_met(&no_completed), None, "no completions: no verdict");
+    }
+
+    #[test]
+    fn a_late_ask_holds_the_cap_off_for_its_window() {
+        let _serial = serial();
+        // The counters are global; only the window id matters to this check.
+        counts::first_look(counts::NORMAL, 1_000, false);
+        assert!(counts::late_ask_in_window(), "the ask found its batch decoding, so the cap stays off");
+    }
+
+    #[test]
+    fn the_cap_holds_back_a_background_start_until_a_read_finishes() {
+        let _serial = serial();
+        let mut lanes = lanes();
+        // The title's queues are all priority 2 (class high) on this build.
+        lane(&mut lanes, 0, 2, 2);
+        let _ = counts::admission_take();
+        let first = lanes.start_with(1).expect("the first background read starts under the cap");
+        assert!(lanes.start_with(1).is_none(), "the cap allows one background read at once");
+        assert!(lanes.starved, "the worker is to be woken when the started read finishes");
+        assert_eq!(counts::admission_take(), (1, 1), "one start held back, one read waited for it");
+        lanes.finish(&first, Ok(()));
+        let second = lanes.start_with(1).expect("the finished read freed the slot");
+        assert_eq!(second.seq, 1, "the next read, in order");
+    }
+
+    #[test]
+    fn the_switch_off_keeps_todays_admission() {
+        let _serial = serial();
+        let mut lanes = lanes();
+        lane(&mut lanes, 0, 2, 2);
+        let first = lanes.start_with(0).expect("with the switch off every read starts as before");
+        let second = lanes.start_with(0).expect("nothing is held back");
+        assert!(lanes.start_with(0).is_none(), "no reads left");
+        assert!(!lanes.starved, "no admission wait");
+        assert!(!first.note.waited && !second.note.waited, "no read waited for admission");
+    }
+
+    #[test]
+    fn the_cap_leaves_the_titles_higher_classes_alone() {
+        let _serial = serial();
+        let mut lanes = lanes();
+        lane(&mut lanes, 0, -1, 2); // background: the lowest class present
+        lane(&mut lanes, 1, 2, 1); // the title's high-priority work
+        let background = lanes.start_with(1).expect("the first background read starts under the cap");
+        assert_eq!(background.lane, 0);
+        let high = lanes.start_with(1).expect("the capped class does not hold back a higher one");
+        assert_eq!(high.lane, 1, "the high class still starts");
+        assert!(lanes.start_with(1).is_none(), "the background class is capped at one");
+        lanes.finish(&background, Ok(()));
+        assert!(lanes.start_with(1).is_some(), "a background read starts once one has finished");
+    }
+
+    #[test]
+    fn the_decode_line_names_every_class_and_the_admission_counts() {
+        let _serial = serial();
+        let line = counts::decode_line(5.0);
+        for name in counts::CLASS_NAMES {
+            assert!(line.contains(&format!("{name}:")), "{line}");
+        }
+        assert!(line.contains("decode admission"), "the admission counters print: {line}");
+        assert!(counts::line().contains("status entries written"), "the batch line stays");
     }
 }
 
