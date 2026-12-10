@@ -45,7 +45,7 @@
 //! line.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, SeqCst}};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -65,6 +65,10 @@ pub(super) trait Work: Send {
     fn met(ask: &Self::Ask) -> bool;
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
+    /// Whether it is a lightweight fence signal that does not launch GPU work.
+    fn is_signal(&self) -> bool {
+        false
+    }
     /// Whether it is a submission.
     fn runs(&self) -> bool;
     /// Whether it stands for other work, which takes its place in the line
@@ -106,6 +110,11 @@ pub(super) trait Work: Send {
     fn meets(&self, _wait: &Self) -> bool {
         false
     }
+    /// Whether ready heads of other title queues may be coalesced into the
+    /// same host submission when all title queues target one host queue.
+    fn join_cross_queue() -> bool {
+        false
+    }
     /// Whether the other queue's entries up to the one that meets a refused
     /// wait are taken along before it (`VICTORY_JOIN_BORROW`); without it
     /// the line only says what it found ([`Work::borrow_seen`]).
@@ -115,6 +124,10 @@ pub(super) trait Work: Send {
     /// A wait of `queue` ended a taking along; `writer`: the other queue
     /// whose `count`-th entry in the line meets it, if one does.
     fn borrow_seen(_queue: usize, _wait: &Self, _writer: Option<(usize, usize)>) {}
+    /// Called just before executing a `Run`/`Joined` entry when the immediate
+    /// next entry in the line is a `Present`, so the host send stage can wait
+    /// briefly to coalesce the trailing `present_copy` into this submission.
+    fn followed_by_present() {}
     /// [`Work::take_along`] is asked for another queue's entries
     /// (`on`), or no longer: what it refuses meanwhile is not what ended
     /// the taking along.
@@ -155,6 +168,12 @@ pub(super) trait Work: Send {
     /// numbers.
     fn stands(&self) -> usize {
         STOOD_OTHER
+    }
+    /// When the lane stands idle at [`STOOD_LISTS`], lets `victory-submit`
+    /// help translate one waiting blocking list from `asks` (stopping between
+    /// chunks once `stop()` returns true) instead of sleeping on a 1 ms timer.
+    fn help_translating(_asks: &[Self::Ask], _stop: &dyn Fn() -> bool) -> bool {
+        false
     }
 }
 
@@ -212,9 +231,63 @@ impl<W> State<W> {
     }
 }
 
+/// Auto-reset Win32 event paired with a thread-local high-resolution waitable
+/// timer so `STOOD_VALUE` waits wake in microseconds on `push`/`wake`/`drain`
+/// instead of sleeping blindly for up to 250 us.
+struct WakeEvent(OnceLock<usize>);
+
+impl WakeEvent {
+    const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    fn raw(&self) -> usize {
+        *self.0.get_or_init(|| {
+            use windows_sys::Win32::System::Threading::CreateEventW;
+            // SAFETY: unnamed auto-reset event, initially non-signaled.
+            let h = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+            h as usize
+        })
+    }
+
+    fn signal(&self) {
+        if let Some(&h) = self.0.get()
+            && h != 0
+        {
+            use windows_sys::Win32::Foundation::HANDLE;
+            use windows_sys::Win32::System::Threading::SetEvent;
+            // SAFETY: live Win32 event owned by `self` until `Drop`.
+            unsafe { SetEvent(h as HANDLE) };
+        }
+    }
+
+    fn wait_high_res_us(&self, us: u64) {
+        sleep_high_res_or_event_us(us, self.raw());
+    }
+}
+
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        if let Some(&h) = self.0.get()
+            && h != 0
+        {
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+            // SAFETY: exclusive ownership during `Drop`.
+            unsafe { CloseHandle(h as HANDLE) };
+        }
+    }
+}
+
 /// See the module's text.
 pub(super) struct Lane<W: Work> {
     state: Mutex<State<W>>,
+    /// Lock-free mirror of `state.asked`, checked during bounded `STOOD_VALUE`
+    /// spin-waits so arriving work wakes the lane immediately.
+    asked_gen: AtomicU64,
+    /// True while `serve()` is parked inside a wakeable `STOOD_VALUE` wait.
+    value_waiting: AtomicBool,
+    /// Event signaled whenever `asked_gen` advances while `value_waiting` is true.
+    wake_event: WakeEvent,
     /// Something to look at.
     work: Condvar,
     /// Something was done, or a look at the line ended.
@@ -234,8 +307,18 @@ impl<W: Work> Lane<W> {
                 runs: 0,
                 floors: Vec::new(),
             }),
+            asked_gen: AtomicU64::new(0),
+            value_waiting: AtomicBool::new(false),
+            wake_event: WakeEvent::new(),
             work: Condvar::new(),
             moved: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn notify_value_waiter(&self) {
+        if self.value_waiting.load(SeqCst) {
+            self.wake_event.signal();
         }
     }
 
@@ -269,7 +352,9 @@ impl<W: Work> Lane<W> {
             Self::put(&mut state, queue, what, mark);
         }
         state.asked += 1;
+        self.asked_gen.store(state.asked, SeqCst);
         drop(state);
+        self.notify_value_waiter();
         self.work.notify_one();
     }
 
@@ -297,7 +382,9 @@ impl<W: Work> Lane<W> {
         // again before it sleeps: only a sleeping one has to be woken.)
         let wake = state.asked == state.served;
         state.asked += 1;
+        self.asked_gen.store(state.asked, SeqCst);
         drop(state);
+        self.notify_value_waiter();
         if wake {
             self.work.notify_one();
         }
@@ -316,7 +403,9 @@ impl<W: Work> Lane<W> {
             return;
         }
         state.asked += 1;
+        self.asked_gen.store(state.asked, SeqCst);
         drop(state);
+        self.notify_value_waiter();
         self.work.notify_one();
     }
 
@@ -331,7 +420,9 @@ impl<W: Work> Lane<W> {
             return;
         }
         state.asked += 1;
+        self.asked_gen.store(state.asked, SeqCst);
         let ticket = state.asked;
+        self.notify_value_waiter();
         self.work.notify_one();
         while state.served < ticket {
             state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -374,10 +465,121 @@ impl<W: Work> Lane<W> {
                     }
                     (why, Instant::now())
                 });
+                let mut spun_value = false;
                 while state.asked == state.served {
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
+                        // When standing on a CPU-written memory value wait, do
+                        // a brief bounded spin/yield (<= 150 us) with the lane
+                        // lock released to avoid Windows 1 ms timer overshoot
+                        // before falling back to `wait_timeout(1ms)`.
+                        if !spun_value {
+                            let mut seen_q: Vec<usize> = Vec::new();
+                            let mut value_waits: Vec<W::Ask> = Vec::new();
+                            for e in &state.items {
+                                if !seen_q.contains(&e.queue) {
+                                    seen_q.push(e.queue);
+                                    if e.what.stands() == STOOD_VALUE
+                                        && let Some(ask) = e.what.ask()
+                                    {
+                                        value_waits.push(ask);
+                                    }
+                                }
+                            }
+                            if !value_waits.is_empty() {
+                                spun_value = true;
+                                let seen_asked = state.asked;
+                                drop(state);
+                                let spin_start = Instant::now();
+                                let mut met = false;
+                                while spin_start.elapsed() < Duration::from_micros(150) {
+                                    if self.asked_gen.load(Acquire) != seen_asked
+                                        || value_waits.iter().any(|ask| W::met(ask))
+                                    {
+                                        met = true;
+                                        break;
+                                    }
+                                    if spin_start.elapsed() < Duration::from_micros(30) {
+                                        for _ in 0..16 {
+                                            std::hint::spin_loop();
+                                        }
+                                    } else {
+                                        std::thread::yield_now();
+                                    }
+                                }
+                                state = self.lock();
+                                if met || state.asked != state.served {
+                                    break;
+                                }
+                                if state.items.is_empty() {
+                                    continue;
+                                }
+                                // Still waiting on a CPU-written memory value: poll
+                                // up to 1 ms in <= 250 us wakeable high-res timer
+                                // slices (`WaitForMultipleObjects([wake_event, timer])`)
+                                // so `push`/`wake`/`drain` breaks out immediately
+                                // instead of overshooting up to 250 us or 1-2 ms.
+                                drop(state);
+                                let deadline = Instant::now() + Duration::from_millis(1);
+                                loop {
+                                    self.value_waiting.store(true, SeqCst);
+                                    if self.asked_gen.load(SeqCst) != seen_asked
+                                        || value_waits.iter().any(|ask| W::met(ask))
+                                    {
+                                        self.value_waiting.store(false, Relaxed);
+                                        break;
+                                    }
+                                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                        self.value_waiting.store(false, Relaxed);
+                                        break;
+                                    };
+                                    let slice_us = (rem.as_micros() as u64).clamp(1, 250);
+                                    self.wake_event.wait_high_res_us(slice_us);
+                                    self.value_waiting.store(false, Relaxed);
+                                    if self.asked_gen.load(Acquire) != seen_asked
+                                        || value_waits.iter().any(|ask| W::met(ask))
+                                    {
+                                        break;
+                                    }
+                                }
+                                state = self.lock();
+                                break;
+                            }
+                        }
+                        // When standing on untranslated lists (`STOOD_LISTS`),
+                        // let `victory-submit` help translate a waiting list
+                        // that actually blocks a queue head (avoiding pulling
+                        // an unrelated later list while the blocking head is
+                        // finishing on a `victory-thin` worker).
+                        let list_asks = {
+                            let mut seen_q: Vec<usize> = Vec::new();
+                            let mut asks: Vec<W::Ask> = Vec::new();
+                            for e in &state.items {
+                                if !seen_q.contains(&e.queue) {
+                                    seen_q.push(e.queue);
+                                    if e.what.stands() == STOOD_LISTS
+                                        && let Some(ask) = e.what.ask()
+                                    {
+                                        asks.push(ask);
+                                    }
+                                }
+                            }
+                            asks
+                        };
+                        if !list_asks.is_empty() {
+                            let seen_asked = state.asked;
+                            drop(state);
+                            let helped =
+                                W::help_translating(&list_asks, &|| self.asked_gen.load(Acquire) != seen_asked);
+                            state = self.lock();
+                            if helped || state.asked != state.served {
+                                break;
+                            }
+                            if state.items.is_empty() {
+                                continue;
+                            }
+                        }
                         // It stands at something the CPU may write without
                         // a call of ours.
                         let (back, out) =
@@ -473,6 +675,99 @@ impl<W: Work> Lane<W> {
     /// again. `Ok`: the wait was taken; `Err`: it was not (it is given
     /// back; what was taken of the other queue stays taken, in its order).
     /// `runs` and `mark` grow by what was taken.
+    /// Pops the next entry of `queue` before `limit` for coalescing behind
+    /// `taking`. Refuses to pop a wait (`borrows()` or non-folded `ask()`)
+    /// unless a compatible `Run` behind it on `queue` will join `taking`.
+    fn pop_along(&self, queue: usize, limit: u64, _taking: &W, allow_folded: bool) -> Result<(usize, Entry<W>), bool> {
+        let is_wait = |w: &W| w.borrows() || (w.ask().is_some() && !w.folded());
+        let mut state = self.lock();
+        let Some(at) = state.items.iter().position(|e| e.queue == queue && e.number < limit) else {
+            return Err(false);
+        };
+        if state.items[at].what.folded() && !allow_folded {
+            return Err(true);
+        }
+        if is_wait(&state.items[at].what) {
+            let cand = state
+                .items
+                .iter()
+                .skip(at + 1)
+                .take_while(|e| e.number < limit)
+                .filter(|e| e.queue == queue)
+                .find(|e| !is_wait(&e.what));
+            match cand {
+                Some(c) if !c.what.folded() && c.what.runs() => {}
+                Some(c) => return Err(c.what.folded()),
+                None => return Err(false),
+            }
+        }
+        Ok((at, state.items.remove(at).ok_or(false)?))
+    }
+
+    /// When all title queues target one host queue (`W::join_cross_queue()`),
+    /// pops the oldest ready head of another queue (`other != queue`) strictly
+    /// before `limit` and before the first `Present` (`shows()`), preserving
+    /// per-queue FIFO order and refusing to orphan waits ahead of incompatible runs.
+    fn pop_along_other(&self, queue: usize, limit: u64, _taking: &W) -> Option<(usize, Entry<W>)> {
+        let is_wait = |w: &W| w.borrows() || (w.ask().is_some() && !w.folded());
+        let mut state = self.lock();
+        let present = state
+            .items
+            .iter()
+            .take_while(|e| e.number < limit)
+            .find(|e| e.what.shows())
+            .map_or(limit, |e| e.number);
+        let mut seen: Vec<usize> = vec![queue];
+        let mut chosen: Option<usize> = None;
+        for (idx, e) in state.items.iter().enumerate() {
+            if e.number >= present {
+                break;
+            }
+            if seen.contains(&e.queue) {
+                continue;
+            }
+            seen.push(e.queue);
+            if e.what.shows() {
+                continue;
+            }
+            if e.what.folded() {
+                let free = e.what.ask().is_none_or(|ask| W::met(&ask));
+                if free {
+                    chosen = Some(idx);
+                    break;
+                }
+                continue;
+            }
+            if let Some(ask) = e.what.ask()
+                && !W::met(&ask)
+            {
+                continue;
+            }
+            if is_wait(&e.what) || !e.what.runs() {
+                // Only pull a signal or already-met wait from another queue when
+                // a `Run` immediately follows it on that same queue.
+                let cand = state
+                    .items
+                    .iter()
+                    .skip(idx + 1)
+                    .take_while(|n| n.number < present)
+                    .filter(|n| n.queue == e.queue)
+                    .find(|n| !is_wait(&n.what) && (n.what.runs() || n.what.folded() || n.what.shows()));
+                if let Some(c) = cand
+                    && !c.what.folded()
+                    && c.what.runs()
+                {
+                    chosen = Some(idx);
+                    break;
+                }
+                continue;
+            }
+            chosen = Some(idx);
+            break;
+        }
+        chosen.and_then(|at| state.items.remove(at).map(|e| (at, e)))
+    }
+
     fn borrow(&self, taking: &mut W, queue: usize, wait: W, limit: u64, runs: &mut usize, mark: &mut u64) -> Result<(), W> {
         let plan = Self::borrow_plan(&self.lock(), queue, &wait, limit);
         W::borrow_seen(queue, &wait, plan);
@@ -500,7 +795,8 @@ impl<W: Work> Lane<W> {
             match taking.take_along(what) {
                 Ok(run) => {
                     *runs += usize::from(run);
-                    *mark = (*mark).max(theirs);
+                    let floor = self.lock().floor(theirs_queue);
+                    *mark = (*mark).max(theirs).max(floor);
                     if waits {
                         let later = W::mark_later();
                         self.lock().raise(theirs_queue, later);
@@ -609,14 +905,30 @@ impl<W: Work> Lane<W> {
         }
         // What follows it in its queue, if that can go with it. (Nobody else
         // takes anything out, and what comes in goes to the end.)
+        let mut same_done = false;
+        let mut eff_limit = limit;
         while runs > 0 && !forced {
-            let next = {
-                let mut state = self.lock();
-                let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < limit);
-                at.and_then(|at| Some((at, state.items.remove(at)?)))
-            };
-            let Some((at, next)) = next else {
-                W::along_ended(false);
+            let (at, next) = if !same_done {
+                match self.pop_along(entry.queue, eff_limit, &entry.what, true) {
+                    Ok(pair) => pair,
+                    Err(untranslated) => {
+                        if !untranslated
+                            && W::join_cross_queue()
+                            && let Some(pair) = self.pop_along_other(entry.queue, eff_limit, &entry.what)
+                        {
+                            pair
+                        } else {
+                            W::along_ended(untranslated);
+                            break;
+                        }
+                    }
+                }
+            } else if W::join_cross_queue() {
+                let Some(pair) = self.pop_along_other(entry.queue, eff_limit, &entry.what) else {
+                    break;
+                };
+                pair
+            } else {
                 break;
             };
             // (Back where it was: parts of one submission share a number.)
@@ -640,7 +952,8 @@ impl<W: Work> Lane<W> {
             match entry.what.take_along(what) {
                 Ok(run) => {
                     runs += usize::from(run);
-                    mark = mark.max(theirs);
+                    let floor = self.lock().floor(queue);
+                    mark = mark.max(theirs).max(floor);
                     if waits {
                         let later = W::mark_later();
                         self.lock().raise(queue, later);
@@ -666,13 +979,29 @@ impl<W: Work> Lane<W> {
                     }
                 }
                 Err(what) => {
+                    let is_present = what.shows();
                     self.lock().items.insert(at, Entry { number, queue, what, mark: theirs });
+                    if is_present && queue == entry.queue && W::join_cross_queue() {
+                        eff_limit = eff_limit.min(number);
+                        same_done = true;
+                        continue;
+                    }
                     break;
                 }
             }
         }
         if runs > 0 {
-            let floor = self.lock().floor(entry.queue);
+            let state = self.lock();
+            let floor = state.floor(entry.queue);
+            let next_is_present = state
+                .items
+                .iter()
+                .find(|e| !e.what.is_signal())
+                .is_some_and(|e| e.what.shows());
+            drop(state);
+            if next_is_present {
+                W::followed_by_present();
+            }
             entry.what.marked(mark.max(floor));
         }
         entry.what.go(forced);
@@ -684,6 +1013,65 @@ impl<W: Work> Lane<W> {
         }
         self.moved.notify_all();
         true
+    }
+}
+
+/// Sleeps for up to `us` microseconds using a thread-local Windows
+/// high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`),
+/// waking immediately if `event` (an auto-reset Win32 event handle, or `0`)
+/// is signaled.
+fn sleep_high_res_or_event_us(us: u64, event: usize) {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+        TIMER_ALL_ACCESS, WaitForMultipleObjects, WaitForSingleObject,
+    };
+    struct HighResTimer(HANDLE);
+    impl Drop for HighResTimer {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: handle owned exclusively by this thread-local.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+    thread_local! {
+        static TIMER: HighResTimer = {
+            // SAFETY: null security attributes and unnamed high-res timer.
+            let h = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            HighResTimer(h)
+        };
+    }
+    let due_100ns = -(us.saturating_mul(10) as i64);
+    let waited = TIMER.with(|t| {
+        if t.0.is_null() {
+            return false;
+        }
+        // SAFETY: live thread-local waitable timer handle with relative due time;
+        // `event` (when non-zero) is owned by `WakeEvent` for the duration of this call.
+        unsafe {
+            if SetWaitableTimer(t.0, &due_100ns, 0, None, std::ptr::null(), 0) != 0 {
+                if event != 0 {
+                    let handles = [event as HANDLE, t.0];
+                    let _ = WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE);
+                } else {
+                    let _ = WaitForSingleObject(t.0, INFINITE);
+                }
+                true
+            } else {
+                false
+            }
+        }
+    });
+    if !waited {
+        std::thread::sleep(Duration::from_micros(us));
     }
 }
 
@@ -823,6 +1211,20 @@ impl Work for Job {
         }
     }
 
+    fn help_translating(asks: &[Ask], stop: &dyn Fn() -> bool) -> bool {
+        let mut targets = Vec::new();
+        for ask in asks {
+            if let Ask::Lists(recordings) = ask {
+                for r in recordings.iter() {
+                    if !r.done() {
+                        targets.push(r.clone());
+                    }
+                }
+            }
+        }
+        crate::list::thin::help_one_matching(&targets, stop)
+    }
+
     fn met(ask: &Ask) -> bool {
         match ask {
             Ask::Wait(fence, value) => crate::fence::completed(fence.as_this()) >= *value,
@@ -835,6 +1237,10 @@ impl Work for Job {
         matches!(self, Job::Present(..))
     }
 
+    fn is_signal(&self) -> bool {
+        matches!(self, Job::Signal(..))
+    }
+
     fn runs(&self) -> bool {
         matches!(self, Job::Run(..) | Job::Joined(..) | Job::Lists(..))
     }
@@ -843,6 +1249,9 @@ impl Work for Job {
         if crate::host::joins().0 >= 2 {
             JOIN_ENDS[if untranslated { END_UNTRANSLATED } else { END_EMPTY }].fetch_add(1, Relaxed);
         }
+    }
+    fn followed_by_present() {
+        crate::host::mark_followed_by_present();
     }
 
     fn borrows(&self) -> bool {
@@ -860,6 +1269,10 @@ impl Work for Job {
         // The last of its lists that writes there decides, as for the
         // lists of the submission the wait is taken along with.
         order.iter().rev().any(|&i| crate::host::will_meet(lists[i].host(), wait))
+    }
+
+    fn join_cross_queue() -> bool {
+        crate::host::joins().0 >= 2 && !crate::queues::enabled() && join_cross_queue_on()
     }
 
     fn borrow_on() -> bool {
@@ -1000,7 +1413,7 @@ impl Work for Job {
                 if other != queue {
                     JOIN_MIXED.set(true);
                 }
-                let waited = JOIN_NEEDS_WAIT.take() || other != queue;
+                let waited = JOIN_NEEDS_WAIT.take();
                 parts.push((order.len(), waited));
                 order.extend(then.into_iter().map(|i| i + lists.len()));
                 lists.extend(more);
@@ -1163,6 +1576,14 @@ thread_local! {
     /// meanwhile.
     static BORROWING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BORROW_STOPPED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// Whether ready heads of other title queues coalesce into the same host
+/// submission when all title queues target one host queue
+/// (`VICTORY_JOIN_CROSS_QUEUE`; on by default unless `=0`).
+fn join_cross_queue_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_CROSS_QUEUE").as_deref() != Some(std::ffi::OsStr::new("0")))
 }
 
 /// Whether a wait for a memory value that ends a taking along takes in the
@@ -1659,6 +2080,9 @@ mod tests {
         fn meets(&self, wait: &T) -> bool {
             matches!((self, wait), (T::Group(names, ..), T::Value(label)) if names.contains(label))
         }
+        fn join_cross_queue() -> bool {
+            CROSS_QUEUE_HERE.get()
+        }
         fn borrow_on() -> bool {
             BORROW_HERE.get()
         }
@@ -1726,6 +2150,7 @@ mod tests {
         static PREP_FLOORS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
         /// [`Work::borrow_on`] in a test, and what the line said of the
         /// waits that ended a taking along and of the borrowings.
+        static CROSS_QUEUE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static BORROW_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static SEEN: std::cell::RefCell<Vec<(usize, Option<(usize, usize)>)>> = const { std::cell::RefCell::new(Vec::new()) };
         static DONE: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2034,6 +2459,46 @@ mod tests {
         assert_eq!(PREP_FLOORS.take(), [1]);
         assert_eq!(*log.lock().unwrap(), ["other_queue", "behind_wait"]);
     }
+
+    #[test]
+    fn cross_queue_coalescing_merges_ready_heads_respecting_fifo_presents_and_waits() {
+        let log: Log = Default::default();
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+        let f = fence();
+
+        // 1. Ready heads of queue 1 + queue 2 coalesce into one group (max 3 parts).
+        CROSS_QUEUE_HERE.set(true);
+        let lane = Lane::new();
+        lane.push(1, [part("g1")]);
+        lane.push(2, [part("c1"), part("c2")]);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["g1+c1+c2"]);
+        log.lock().unwrap().clear();
+
+        // 2. Never pulls work across a Present barrier.
+        let lane = Lane::new();
+        lane.push(1, [part("g1")]);
+        lane.push(2, [part("c1")]);
+        lane.push(1, [T::Present("P", log.clone())]);
+        lane.push(2, [part("c_after")]);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["g1+c1", "P", "c_after"]);
+        log.lock().unwrap().clear();
+
+        // 3. Skips queues blocked on an unmet fence wait without breaking FIFO.
+        let lane = Lane::new();
+        lane.push(1, [part("g1")]);
+        lane.push(2, [T::Wait(f, 1), part("c_blocked")]);
+        lane.push(3, [part("c3")]);
+        let limit = lane.lock().next;
+        assert!(lane.step(limit));
+        assert_eq!(*log.lock().unwrap(), ["g1+c3"]);
+        assert!(lane.has_wait(2));
+        crate::fence::set(f as This, 1);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["g1+c3", "c_blocked"]);
+        CROSS_QUEUE_HERE.set(false);
+    }
 }
 
 /// Fence ownership in the line (xmem #830): a queued wait, signal, joined
@@ -2183,5 +2648,26 @@ mod fence_retention {
         );
         assert!(made.load(Ordering::Relaxed), "a queued job is constructed");
         assert!(!ran.load(Ordering::Relaxed), "and the immediate path does not run");
+    }
+
+    #[test]
+    fn wake_event_interrupts_high_res_sleep_immediately() {
+        let ev = std::sync::Arc::new(WakeEvent::new());
+        // Initialize the handle on the main thread before spawning.
+        let _ = ev.raw();
+        let ev2 = ev.clone();
+        let started = Instant::now();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2));
+            ev2.signal();
+        });
+        // Sleep budget is 100 ms; `signal()` after ~2 ms must interrupt it well before 100 ms.
+        ev.wait_high_res_us(100_000);
+        let elapsed = started.elapsed();
+        t.join().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(60),
+            "WakeEvent failed to interrupt high-res wait early (elapsed {elapsed:?})"
+        );
     }
 }

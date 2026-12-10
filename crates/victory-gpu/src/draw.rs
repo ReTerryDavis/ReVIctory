@@ -568,6 +568,13 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) â†’ first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Per-list whole-group cache for direct descriptor tables (`plan.direct`),
+    /// avoiding repeated per-entry lookups in the 1 MiB `entries_ready.map` and
+    /// `host.marks` when consecutive draws bind unchanged direct tables.
+    direct_groups: DirectGroupCache,
+    /// Reusable scratch buffer for recording missed direct-table groups without
+    /// per-draw heap allocation.
+    direct_rec_scratch: Vec<(u8, CachedDirectSlot)>,
     /// Which of the parts the list is cut into at its waits
     /// ([`State::replay`]) records now.
     part: u32,
@@ -848,6 +855,7 @@ impl State {
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.entries_ready.clear();
+        self.direct_groups.clear();
         self.root_views.clear();
         self.cbv_verified.clear();
         self.tables_gone = true;
@@ -1016,19 +1024,41 @@ const fn heap_spread() -> bool {
     true
 }
 
+/// Number of disjoint pointer-partitioned shards inside [`HeapRanges`] so
+/// `heap_buffer_pass` can reduce ~42k active buffer slots into deduplicated
+/// per-copy spans in parallel across `victory-views` without any cross-shard
+/// hash-map merge.
+const HEAP_RANGE_SHARDS: usize = 8;
+
+/// One active slot's cached buffer range and descriptor identity in [`HeapRanges`].
+struct HeapEntry<T> {
+    slot: u32,
+    value: T,
+    from: u64,
+    to: u64,
+    /// Descriptor `(generation << 32) | index` when this entry was recorded.
+    key: u64,
+    /// `crate::shadow::copies_changed()` snapshot when this entry was recorded.
+    epoch: u64,
+    /// Whether the descriptor is a UAV (`picked::shown`).
+    written: bool,
+}
+
 /// The host copy and range the buffer view of each of a heap's slots reads
-/// ([`State::heap_buffers`]), by slot, stored in a compact dense array with an
-/// O(1) slot-to-index table so full-heap sweeps scan only active slots
-/// sequentially (~2 MB) instead of taking tens of thousands of random cache
-/// misses across a million-slot sparse array.
+/// ([`State::heap_buffers`]), by slot, partitioned into [`HEAP_RANGE_SHARDS`]
+/// compact dense shards with an O(1) packed slot-to-`(shard, index)` table.
 struct HeapRanges<T> {
-    dense: Vec<(u32, T, u64, u64)>,
+    shards: [Vec<HeapEntry<T>>; HEAP_RANGE_SHARDS],
+    /// Packed `(shard << 29) | idx`, or `ABSENT`.
     pos: Vec<u32>,
 }
 
 impl<T> Default for HeapRanges<T> {
     fn default() -> Self {
-        Self { dense: Vec::new(), pos: Vec::new() }
+        Self {
+            shards: std::array::from_fn(|_| Vec::new()),
+            pos: Vec::new(),
+        }
     }
 }
 
@@ -1054,80 +1084,145 @@ pub(crate) struct BufferSweep {
 
 impl<T> HeapRanges<T> {
     const ABSENT: u32 = u32::MAX;
+    const IDX_MASK: u32 = (1 << 29) - 1;
 
+    #[inline]
+    fn pack(shard: usize, idx: usize) -> u32 {
+        debug_assert!(shard < HEAP_RANGE_SHARDS && idx <= Self::IDX_MASK as usize);
+        ((shard as u32) << 29) | (idx as u32)
+    }
+
+    #[inline]
+    fn unpack(packed: u32) -> (usize, usize) {
+        ((packed >> 29) as usize, (packed & Self::IDX_MASK) as usize)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.shards.iter().map(Vec::len).sum()
+    }
+
+    #[cfg(test)]
     #[inline]
     fn has(&self, slot: u32) -> bool {
         self.pos.get(slot as usize).is_some_and(|&p| p != Self::ABSENT)
     }
 
     fn clear(&mut self) {
-        for &(slot, _, _, _) in &self.dense {
-            self.pos[slot as usize] = Self::ABSENT;
+        for shard in &mut self.shards {
+            for entry in shard.iter() {
+                self.pos[entry.slot as usize] = Self::ABSENT;
+            }
+            shard.clear();
         }
-        self.dense.clear();
     }
 
-    fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
+    fn remove_slot(&mut self, slot: u32) {
         let idx = slot as usize;
-        match range {
-            None => {
-                let Some(&p) = self.pos.get(idx) else {
-                    return;
-                };
-                if p == Self::ABSENT {
-                    return;
-                }
-                let p = p as usize;
-                self.pos[idx] = Self::ABSENT;
-                let last = self.dense.len() - 1;
-                self.dense.swap_remove(p);
-                if p != last {
-                    let moved_slot = self.dense[p].0 as usize;
-                    self.pos[moved_slot] = p as u32;
-                }
-            }
-            Some((value, from, to)) => {
-                if idx >= self.pos.len() {
-                    self.pos.resize(idx + 1, Self::ABSENT);
-                }
-                let p = self.pos[idx];
-                if p != Self::ABSENT {
-                    self.dense[p as usize] = (slot, value, from, to);
-                } else {
-                    let next = self.dense.len() as u32;
-                    self.dense.push((slot, value, from, to));
-                    self.pos[idx] = next;
-                }
-            }
+        let Some(&packed) = self.pos.get(idx) else {
+            return;
+        };
+        if packed == Self::ABSENT {
+            return;
         }
+        let (shard_idx, p) = Self::unpack(packed);
+        self.pos[idx] = Self::ABSENT;
+        let shard = &mut self.shards[shard_idx];
+        let last = shard.len() - 1;
+        shard.swap_remove(p);
+        if p != last {
+            let moved_slot = shard[p].slot as usize;
+            self.pos[moved_slot] = Self::pack(shard_idx, p);
+        }
+    }
+
+    fn set_entry(&mut self, slot: u32, shard_idx: usize, entry: Option<HeapEntry<T>>) {
+        let Some(entry) = entry else {
+            self.remove_slot(slot);
+            return;
+        };
+        let shard_idx = shard_idx & (HEAP_RANGE_SHARDS - 1);
+        let idx = slot as usize;
+        if idx >= self.pos.len() {
+            self.pos.resize(idx + 1, Self::ABSENT);
+        }
+        let packed = self.pos[idx];
+        if packed != Self::ABSENT {
+            let (old_shard, p) = Self::unpack(packed);
+            if old_shard == shard_idx {
+                self.shards[old_shard][p] = entry;
+                return;
+            }
+            self.remove_slot(slot);
+        }
+        let next = self.shards[shard_idx].len();
+        self.shards[shard_idx].push(entry);
+        self.pos[idx] = Self::pack(shard_idx, next);
+    }
+
+    #[cfg(test)]
+    fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
+        self.set_entry(
+            slot,
+            (slot as usize) & (HEAP_RANGE_SHARDS - 1),
+            range.map(|(value, from, to)| HeapEntry { slot, value, from, to, key: 0, epoch: 0, written: false }),
+        );
     }
 
     /// Forgets the slots of one of `parts` parts
     /// (`HostHeap::buffer_slots_of`).
+    #[cfg(test)]
     fn forget_part(&mut self, part: u32, parts: u32) {
+        self.forget_missing_part(part, parts, |_| false);
+    }
+
+    /// Forgets the slots of one of `parts` parts that `keep` says are no longer
+    /// present in the heap's buffer set (slots still in the set are re-checked
+    /// in place by `heap_buffer_pass` without dropping and re-inserting unchanged
+    /// `Arc<Shadow>` entries).
+    fn forget_missing_part(&mut self, part: u32, parts: u32, mut keep: impl FnMut(u32) -> bool) {
         if parts == 0 {
             return;
         }
         let target = part % parts;
-        let mut i = 0;
-        while i < self.dense.len() {
-            let slot = self.dense[i].0;
-            if slot % parts == target {
-                self.pos[slot as usize] = Self::ABSENT;
-                let last = self.dense.len() - 1;
-                self.dense.swap_remove(i);
-                if i != last {
-                    let moved_slot = self.dense[i].0 as usize;
-                    self.pos[moved_slot] = i as u32;
+        for (shard_idx, shard) in self.shards.iter_mut().enumerate() {
+            let mut i = 0;
+            while i < shard.len() {
+                let slot = shard[i].slot;
+                if slot % parts == target && !keep(slot) {
+                    self.pos[slot as usize] = Self::ABSENT;
+                    let last = shard.len() - 1;
+                    shard.swap_remove(i);
+                    if i != last {
+                        let moved_slot = shard[i].slot as usize;
+                        self.pos[moved_slot] = Self::pack(shard_idx, i);
+                    }
+                } else {
+                    i += 1;
                 }
-            } else {
-                i += 1;
             }
         }
     }
 
     fn ranges(&self) -> impl Iterator<Item = (&T, u64, u64)> {
-        self.dense.iter().map(|(_, value, from, to)| (value, *from, *to))
+        self.shards.iter().flat_map(|s| s.iter().map(|e| (&e.value, e.from, e.to)))
+    }
+}
+
+impl HeapRanges<std::sync::Arc<crate::shadow::Shadow>> {
+    #[inline]
+    fn shard_for(shadow: &std::sync::Arc<crate::shadow::Shadow>) -> usize {
+        ((std::sync::Arc::as_ptr(shadow) as usize) >> 6) & (HEAP_RANGE_SHARDS - 1)
+    }
+
+    #[inline]
+    fn get_entry(&self, slot: u32) -> Option<&HeapEntry<std::sync::Arc<crate::shadow::Shadow>>> {
+        let &packed = self.pos.get(slot as usize)?;
+        if packed == Self::ABSENT {
+            return None;
+        }
+        let (shard_idx, p) = Self::unpack(packed);
+        Some(&self.shards[shard_idx][p])
     }
 }
 
@@ -1885,9 +1980,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
-        // The written ones, and this pass's part of the others.
+        // The written ones, and this pass's part of the others. Only forget
+        // slots in `part` that left `host.buffers` completely; still-live slots
+        // are re-checked in place below, avoiding thousands of unchanged
+        // `Arc<Shadow>` drops/clones and `dense` `swap_remove` churn.
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        ranges.forget_part(part, parts);
+        ranges.forget_missing_part(part, parts, |slot| host.is_buffer_slot(slot));
         let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
         slots.extend(changed.into_iter().filter(|&s| s % parts != part));
         slots
@@ -1914,43 +2012,107 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let heap = Shared(heap);
     // What a slot of the title's shows: its copy and range, and whether it is
     // an unordered view.
-    let look = |index: u32| {
+    // Result of checking one buffer slot against its existing `HeapRanges` entry.
+    enum SlotLook {
+        /// Unchanged non-UAV buffer slot: already present in `ranges` with the
+        /// exact same `(shadow_ptr, from, to, key, written)` — skip `Arc::clone`
+        /// and `ranges.set_entry`.
+        Same,
+        /// Unchanged UAV slot: push to `unordered` without mutating `ranges`.
+        UnorderedOnly(crate::host::aside::Refresh),
+        /// Changed or removed slot: apply `ranges.set_entry(index, ...)` (and push
+        /// to `unordered` if `written`).
+        Update(Option<(crate::host::aside::Refresh, u64, u64, bool)>),
+    }
+    let copies_epoch = crate::shadow::copies_changed();
+    let look = |index: u32, existing: Option<&HeapEntry<std::sync::Arc<crate::shadow::Shadow>>>| -> SlotLook {
         // A draw's table's: the draw brings what it reads up to date.
         if host.copied_tabled(index, frame) {
-            return None;
+            return SlotLook::Update(None);
         }
-        let view = host.mirror_for_pass(index, heap.handle(index)?)?;
-        // The copy the slot shows (`buffer_copy_with`), not the one the
-        // view's range alone would find. Avoids cloning `Arc<Shadow>` for
-        // read-only `in_place` / `gpu_only` buffers that never need refreshes.
-        let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
-        crate::descriptor::host::buffer_copy_with(&view, |shadow, address, len| {
-            #[cfg(feature = "diagnostics")]
-            if host.shows(index, &shadow.buffer) == Some(false) {
-                HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
-            }
-            if !written && (shadow.in_place() || shadow.gpu_only()) {
-                return None;
-            }
-            Some(((shadow.clone(), address, address + len), written))
-        })
-        .flatten()
+        let Some(handle) = heap.handle(index) else {
+            return SlotLook::Update(None);
+        };
+        // Lock-free unchanged-slot fast path (~7k periodic-sweep slots/frame):
+        // if the title slot's descriptor record `(tag, i, gen)` still matches
+        // `existing.key`, the host slot still mirrors that record and keeps the
+        // same `ID3D12Resource`, the descriptor record is live, and the `Shadow`
+        // has not been retired (and for loose windows, `BUFFERS`/`LOOSE` have
+        // not changed), skip `VIEWS`, `buffer_copy_with`, and `shadow::find_with`.
+        // SAFETY: `handle` is a descriptor slot in title memory (`heap.handle`).
+        let [tag, rec_i, rec_gen] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let key = u64::from(rec_gen) << 32 | u64::from(rec_i);
+        if let Some(prev) = existing
+            && tag == crate::descriptor::VIEW_TAG
+            && key == prev.key
+            && host.quick_matches(index, key)
+            && crate::descriptor::record_live(rec_i, rec_gen)
+            && !prev.value.is_retired()
+            && (!prev.value.is_window() || prev.epoch == copies_epoch)
+            && host.kept_matches(index, &prev.value.buffer)
+        {
+            return if prev.written {
+                SlotLook::UnorderedOnly((prev.value.clone(), prev.from, prev.to))
+            } else {
+                SlotLook::Same
+            };
+        }
+        let entry_epoch = crate::shadow::copies_changed();
+        let found = host.mirror_for_pass_with(index, handle, |view| {
+            // The copy the slot shows (`buffer_copy_with`), not the one the
+            // view's range alone would find. Avoids cloning `Arc<Shadow>` for
+            // read-only `in_place` / `gpu_only` buffers and for unchanged slots.
+            let written = crate::picked::on() && view_kind(view) == Some(ResourceType::Uav);
+            crate::descriptor::host::buffer_copy_with(view, |shadow, address, len| {
+                #[cfg(feature = "diagnostics")]
+                if host.shows(index, &shadow.buffer) == Some(false) {
+                    HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+                }
+                let skip_range = shadow.in_place() || shadow.gpu_only();
+                if !written && skip_range {
+                    return SlotLook::Update(None);
+                }
+                let end = address + len;
+                if !skip_range
+                    && let Some(prev) = existing
+                    && std::ptr::eq(std::sync::Arc::as_ptr(&prev.value), std::sync::Arc::as_ptr(shadow))
+                    && prev.from == address
+                    && prev.to == end
+                    && prev.key == key
+                    && prev.written == written
+                    && (!shadow.is_window() || prev.epoch == entry_epoch)
+                {
+                    return if written {
+                        SlotLook::UnorderedOnly((shadow.clone(), address, end))
+                    } else {
+                        SlotLook::Same
+                    };
+                }
+                SlotLook::Update(Some(((shadow.clone(), address, end), key, entry_epoch, written)))
+            })
+        });
+        match found.flatten() {
+            Some(res) => res,
+            None => SlotLook::Update(None),
+        }
     };
     // Some slots at a time, on several threads. Use 64-slot chunks so a few
     // slow brand-new buffer creations do not strand one worker behind the rest,
-    // and skip pushing no-op `None` updates for slots not currently in `ranges`.
+    // and skip pushing unchanged or no-op `None` updates.
     const AT_A_TIME: usize = 64;
     let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
-    let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
+    let found: Vec<std::sync::OnceLock<Vec<(u32, SlotLook)>>> = parts.iter().map(|_| Default::default()).collect();
     {
         let ranges_ref: &HeapRanges<_> = ranges;
         crate::land::each_view(false, parts.len(), &|n| {
             let mut looked = Vec::new();
             crate::shadow::with_held_scope(|| {
                 for &index in parts[n] {
-                    let res = look(index);
-                    if res.is_some() || ranges_ref.has(index) {
-                        looked.push((index, res));
+                    let existing = ranges_ref.get_entry(index);
+                    match look(index, existing) {
+                        SlotLook::Same => {}
+                        SlotLook::Update(None) if existing.is_none() => {}
+                        res => looked.push((index, res)),
                     }
                 }
             });
@@ -1973,51 +2135,32 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::error!(why, "the host device went while buffer views of the heap were made; perhaps one of: {last:#?}");
         crate::host::log_removal_context();
     }
-    for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
-        let range = shows.and_then(|(range, written)| {
-            if written {
-                unordered.push(range.clone());
+    for (index, res) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
+        match res {
+            SlotLook::Same => {}
+            SlotLook::UnorderedOnly(range) => unordered.push(range),
+            SlotLook::Update(shows) => {
+                let entry = shows.and_then(|((shadow, from, to), key, epoch, written)| {
+                    if written {
+                        unordered.push((shadow.clone(), from, to));
+                    }
+                    (!(shadow.in_place() || shadow.gpu_only())).then(|| {
+                        let shard = HeapRanges::shard_for(&shadow);
+                        (shard, HeapEntry { slot: index, value: shadow, from, to, key, epoch, written })
+                    })
+                });
+                match entry {
+                    Some((shard, e)) => ranges.set_entry(index, shard, Some(e)),
+                    None => ranges.remove_slot(index),
+                }
             }
-            (!(range.0.in_place() || range.0.gpu_only())).then_some(range)
-        });
-        ranges.set(index, range);
+        }
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
-    // Per host copy, the span its picked views cover (borrow `&Arc<Shadow>`
-    // from `ranges` and keep a 1-entry cache for adjacent slots sharing a copy
-    // to skip redundant hash lookups).
-    let mut spans: crate::host::ByCopy<(&std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
-    let mut views = 0u32;
-    let mut last: Option<(usize, &std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = None;
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        if shadow.in_place() || shadow.gpu_only() {
-            continue;
-        }
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if let Some((lk, _, lf, lt)) = &mut last
-            && *lk == key
-        {
-            *lf = (*lf).min(from);
-            *lt = (*lt).max(to);
-            continue;
-        }
-        if let Some((lk, ls, lf, lt)) = last.replace((key, shadow, from, to)) {
-            let span = spans.entry(lk).or_insert((ls, lf, lt));
-            span.1 = span.1.min(lf);
-            span.2 = span.2.max(lt);
-        }
-    }
-    if let Some((lk, ls, lf, lt)) = last {
-        let span = spans.entry(lk).or_insert((ls, lf, lt));
-        span.1 = span.1.min(lf);
-        span.2 = span.2.max(lt);
-    }
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
     // one by one cost 14 GB a frame in run 11, before they were
@@ -2029,39 +2172,152 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let every = *EVERY.get_or_init(|| {
         std::env::var("VICTORY_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
     });
-    let mut found = Vec::with_capacity(spans.len());
-    let mut next_unwatched = std::collections::HashMap::new();
-    for &(shadow, from, to) in spans.values() {
-        // Only immutable `Shadow` properties (`in_place`, `gpu_only`, `left`)
-        // may be culled inside `heap_buffer_pass`: its output is cached in
-        // `aside::SWEEPS` across frames and before `Step::Copy` (`watch::wrote`
-        // -> `recomp_mem::invalidate_synced`), `title_memory_written`, or
-        // `watch::gpu_only_freed` run at submission time. Mutable `recomp_mem`
-        // and `watch::gpu_only` state is checked live at submission time by
-        // `Shadow::asked_ahead` and `Shadow::nothing_new_fast`.
-        let to = to.min(from + shadow.left(from));
-        if to <= from {
-            continue;
+    let total_entries = ranges.len();
+    let (found, bytes, copies, views) = if every <= 1 && total_entries >= 4096 {
+        // Each shard of `ranges.shards` holds a strictly disjoint set of
+        // `Arc<Shadow>` pointers (`shard_for`), so all 8 shards reduce their
+        // slots into L1-resident `ByCopy` maps and clone their `Arc<Shadow>`s
+        // in parallel with zero merge step.
+        let shard_out: [std::sync::OnceLock<(Vec<crate::host::aside::Refresh>, u64, usize)>; HEAP_RANGE_SHARDS] =
+            Default::default();
+        let ranges_ref: &HeapRanges<_> = ranges;
+        crate::land::each_view(false, HEAP_RANGE_SHARDS, &|s| {
+            let entries = &ranges_ref.shards[s];
+            let mut spans: crate::host::ByCopy<(&std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
+                crate::host::ByCopy::with_capacity_and_hasher(entries.len() / 8 + 64, Default::default());
+            let mut last: Option<(usize, &std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = None;
+            for entry in entries {
+                let shadow = &entry.value;
+                let (from, to) = (entry.from, entry.to);
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                if let Some((lk, _, lf, lt)) = &mut last
+                    && *lk == key
+                {
+                    *lf = (*lf).min(from);
+                    *lt = (*lt).max(to);
+                    continue;
+                }
+                if let Some((lk, ls, lf, lt)) = last.replace((key, shadow, from, to)) {
+                    let span = spans.entry(lk).or_insert((ls, lf, lt));
+                    span.1 = span.1.min(lf);
+                    span.2 = span.2.max(lt);
+                }
+            }
+            if let Some((lk, ls, lf, lt)) = last {
+                let span = spans.entry(lk).or_insert((ls, lf, lt));
+                span.1 = span.1.min(lf);
+                span.2 = span.2.max(lt);
+            }
+            let mut local_bytes = 0u64;
+            let mut local_found = Vec::with_capacity(spans.len());
+            for &(shadow, from, to) in spans.values() {
+                local_bytes += to - from;
+                if shadow.in_place() || shadow.gpu_only() {
+                    continue;
+                }
+                let to = to.min(from + shadow.left(from));
+                if to <= from {
+                    continue;
+                }
+                local_found.push((shadow.clone(), from, to));
+            }
+            let _ = shard_out[s].set((local_found, local_bytes, spans.len()));
+        });
+        let mut total_found = 0usize;
+        let mut total_bytes = 0u64;
+        let mut total_copies = 0usize;
+        let mut pieces: Vec<Vec<crate::host::aside::Refresh>> = Vec::with_capacity(HEAP_RANGE_SHARDS);
+        for slot in shard_out {
+            if let Some((part, b, c)) = slot.into_inner() {
+                total_found += part.len();
+                total_bytes += b;
+                total_copies += c;
+                pieces.push(part);
+            }
         }
-        if every > 1 && shadow.unwatched() {
-            let id = shadow.id();
-            if let Some(&(last, low, high)) = unwatched.get(&id)
-                && frame >= last && frame - last < every && low <= from && to <= high
+        let mut found = Vec::with_capacity(total_found);
+        for part in pieces {
+            found.extend(part);
+        }
+        if !unwatched.is_empty() {
+            unwatched.clear();
+        }
+        (found, total_bytes, total_copies, total_entries as u32)
+    } else {
+        // Per host copy, the span its picked views cover (borrow `&Arc<Shadow>`
+        // from `ranges` and keep a 1-entry cache for adjacent slots sharing a copy
+        // to skip redundant hash lookups; defer `in_place`/`gpu_only` checks to
+        // the deduplicated `spans` pass so we do not dereference ~42k `Arc<Shadow>`
+        // pointers every frame).
+        let mut spans: crate::host::ByCopy<(&std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
+            crate::host::ByCopy::with_capacity_and_hasher(4096, Default::default());
+        let mut views = 0u32;
+        let mut last: Option<(usize, &std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = None;
+        for (shadow, from, to) in ranges.ranges() {
+            views += 1;
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            if let Some((lk, _, lf, lt)) = &mut last
+                && *lk == key
             {
-                next_unwatched.insert(id, (last, low, high));
+                *lf = (*lf).min(from);
+                *lt = (*lt).max(to);
                 continue;
             }
-            next_unwatched.insert(id, (frame, from, to));
+            if let Some((lk, ls, lf, lt)) = last.replace((key, shadow, from, to)) {
+                let span = spans.entry(lk).or_insert((ls, lf, lt));
+                span.1 = span.1.min(lf);
+                span.2 = span.2.max(lt);
+            }
         }
-        found.push((shadow.clone(), from, to));
-    }
-    let copies = spans.len();
-    drop(spans);
-    *unwatched = next_unwatched;
+        if let Some((lk, ls, lf, lt)) = last {
+            let span = spans.entry(lk).or_insert((ls, lf, lt));
+            span.1 = span.1.min(lf);
+            span.2 = span.2.max(lt);
+        }
+        let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
+        let mut found = Vec::with_capacity(spans.len());
+        let mut next_unwatched = (every > 1).then(std::collections::HashMap::new);
+        for &(shadow, from, to) in spans.values() {
+            if shadow.in_place() || shadow.gpu_only() {
+                continue;
+            }
+            // Only immutable `Shadow` properties (`in_place`, `gpu_only`, `left`)
+            // may be culled inside `heap_buffer_pass`: its output is cached in
+            // `aside::SWEEPS` across frames and before `Step::Copy` (`watch::wrote`
+            // -> `recomp_mem::invalidate_synced`), `title_memory_written`, or
+            // `watch::gpu_only_freed` run at submission time. Mutable `recomp_mem`
+            // and `watch::gpu_only` state is checked live at submission time by
+            // `Shadow::asked_ahead` and `Shadow::nothing_new_fast`.
+            let to = to.min(from + shadow.left(from));
+            if to <= from {
+                continue;
+            }
+            if let Some(next_unwatched) = &mut next_unwatched
+                && shadow.unwatched()
+            {
+                let id = shadow.id();
+                if let Some(&(last, low, high)) = unwatched.get(&id)
+                    && frame >= last && frame - last < every && low <= from && to <= high
+                {
+                    next_unwatched.insert(id, (last, low, high));
+                    continue;
+                }
+                next_unwatched.insert(id, (frame, from, to));
+            }
+            found.push((shadow.clone(), from, to));
+        }
+        let copies = spans.len();
+        drop(spans);
+        if let Some(next_unwatched) = next_unwatched {
+            *unwatched = next_unwatched;
+        } else if !unwatched.is_empty() {
+            unwatched.clear();
+        }
+        (found, bytes, copies, views)
+    };
     drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
-    crate::watch::look_at_holes();
     #[cfg(feature = "diagnostics")]
     for (sum, time) in HEAP_SPLIT.iter().zip([looked - started, refreshed - looked]) {
         sum.fetch_add(time.as_nanos() as u64, Ordering::Relaxed);
@@ -2167,11 +2423,17 @@ impl State {
         // grew again draw by draw, each growth rehashing it (2 % of the
         // translating threads' time in a profile while driving).
         let mut entries = std::mem::take(&mut self.entries_ready);
+        let mut direct_groups = std::mem::take(&mut self.direct_groups);
+        let mut direct_rec_scratch = std::mem::take(&mut self.direct_rec_scratch);
         *self = State::default();
         // (The map holds as much as it did until this reset anyway.)
         if crate::toggled!("VICTORY_MEMO_ROOM") && entries.capacity() <= EntriesReady::ROOM {
             entries.clear();
             self.entries_ready = entries;
+            direct_groups.clear();
+            self.direct_groups = direct_groups;
+            direct_rec_scratch.clear();
+            self.direct_rec_scratch = direct_rec_scratch;
         }
         self.pipeline = pipeline as usize;
     }
@@ -2544,6 +2806,7 @@ impl State {
         self.targets_ready = None;
         self.host_args = Default::default();
         self.entries_ready.clear();
+        self.direct_groups.clear();
         self.root_views.clear();
         self.host_topology = None;
         self.host_viewports_set = false;
@@ -3053,7 +3316,7 @@ impl State {
             }
         }
         let mut bind_timer = BindTimer {
-            started: (!self.rebinding && crate::list::thin::translating()).then(std::time::Instant::now),
+            started: (!self.rebinding && crate::list::thin::timing_phases()).then(std::time::Instant::now),
             tables_ns: 0,
         };
         #[cfg(feature = "diagnostics")]
@@ -3702,6 +3965,7 @@ impl State {
             for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
                 shadow.refresh(list, from, to - from);
             }
+            crate::watch::look_at_holes();
         }
         #[cfg(feature = "diagnostics")]
         let refreshed = std::time::Instant::now();
@@ -6438,27 +6702,45 @@ impl State {
         now: &mut MemoStamp,
         buf_epoch: &mut u64,
         entry_hits: &mut u32,
-    ) {
+    ) -> Option<TableEntryOutcome> {
         // Record `table_read` before reading the title record, then check if
         // the host slot was already mirrored from these words (`VICTORY_ENTRY_QUICK`).
         let (words, already_made, meta) =
             host.read_table_slot_meta(index, handle, table_read_now, mark_read, entry_quick);
         if already_made {
+            let quick_key = u64::from(words[2]) << 32 | u64::from(words[1]);
             if kept && kind == ResourceType::Cbv {
                 if let Some(size) = crate::descriptor::inline_constant_size(words) {
                     crate::port_cbv::in_place(size);
                     host.tabled_meta(index, meta, false, tabled_now, tabled_out, queue_marks);
-                    return;
+                    return Some(TableEntryOutcome {
+                        words,
+                        quick_key,
+                        in_place_cbv: size,
+                        non_cbv: false,
+                        has_tex: false,
+                        has_buf: false,
+                        depth_hit: false,
+                    });
                 }
-            } else if let Some((depth, texture)) =
-                self.entries_ready.get_hit((words, kind, stores, tested_depth), *now, *buf_epoch)
+            } else if let Some((depth, texture, tex_epoch)) =
+                self.entries_ready
+                    .get_hit_detail((words, kind, stores, tested_depth), *now, *buf_epoch)
             {
                 if depth {
                     TESTED_DEPTH.set((tested_depth, true));
                 }
                 *entry_hits += 1;
                 host.tabled_meta(index, meta, texture, tabled_now, tabled_out, queue_marks);
-                return;
+                return Some(TableEntryOutcome {
+                    words,
+                    quick_key,
+                    in_place_cbv: 0,
+                    non_cbv: true,
+                    has_tex: tex_epoch,
+                    has_buf: !tex_epoch,
+                    depth_hit: depth,
+                });
             }
             // The host slot already matches `words`; only `entry_readable` (or
             // non-inline CBV accounting) needs the view. Borrow `&View`
@@ -6480,7 +6762,7 @@ impl State {
             })
             .is_some()
             {
-                return;
+                return None;
             }
         }
         // The host slot is made every time (other threads make and unmake
@@ -6498,6 +6780,7 @@ impl State {
             // Up to date by this draw: not the texture pass's to make.
             host.tabled_meta(index, meta, texture, tabled_now, tabled_out, queue_marks);
         });
+        None
     }
 
     /// [`State::constants_in_place`] without port 5 (shaders read constant
@@ -6876,7 +7159,7 @@ impl State {
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
-        let measure = crate::list::thin::translating();
+        let measure = crate::list::thin::timing_phases();
         let cbv_t0 = measure.then(std::time::Instant::now);
         let mut fresh = [0u64; 4];
         // Tables with constant buffers that keep the title's slots (port 5).
@@ -7029,39 +7312,182 @@ impl State {
                 &dg_spill
             };
             let mut entry_hits = 0u32;
-            for &(g, e) in &plan.direct {
-                let Some(dg) = direct_groups[g] else {
-                    continue;
-                };
-                let u = &plan.groups[g].entries[e];
-                let handle = dg.table + u64::from(u.table_offset_dwords) * 4;
-                let Some(at) = handle.checked_sub(dg.heap_start) else {
-                    continue;
-                };
-                let idx = at >> dg.heap_shift;
-                if idx >= dg.heap_count {
-                    continue;
+            let plan_ptr = std::ptr::from_ref(plan) as usize;
+            let part = self.part;
+            let n_groups = direct_groups.len().min(16);
+            let mut hit_slots = [u16::MAX; 16];
+            let mut all_hit = entry_quick && direct_groups.len() <= 16;
+            let mut any_active = false;
+            if entry_quick {
+                for g in 0..n_groups {
+                    let Some(dg) = direct_groups[g] else {
+                        continue;
+                    };
+                    any_active = true;
+                    let key = (plan_ptr, g, dg.table, dg.kept, stores, tested_depth);
+                    let host_ptr = std::ptr::from_ref(dg.host) as usize;
+                    if let Some(slot_i) = self
+                        .direct_groups
+                        .validate(key, host_ptr, part, frame, now, buf_epoch, dg.host)
+                    {
+                        hit_slots[g] = slot_i as u16;
+                    } else {
+                        all_hit = false;
+                    }
                 }
-                self.table_entry(
-                    list,
-                    dg.host,
-                    idx as u32,
-                    handle,
-                    u.kind,
-                    dg.kept,
-                    frame,
-                    table_read_now,
-                    tabled_now,
-                    mark_read,
-                    tabled_out,
-                    queue_marks,
-                    entry_quick,
-                    stores,
-                    tested_depth,
-                    &mut now,
-                    &mut buf_epoch,
-                    &mut entry_hits,
-                );
+            }
+            if all_hit && any_active {
+                let mut cbv_total = 0u32;
+                let mut depth_hit = false;
+                for &slot_u16 in &hit_slots[..n_groups] {
+                    if slot_u16 == u16::MAX {
+                        continue;
+                    }
+                    let cached = &self.direct_groups.slots[usize::from(slot_u16)];
+                    cbv_total = cbv_total.saturating_add(cached.in_place_cbv_total);
+                    entry_hits += cached.non_cbv_count;
+                    depth_hit |= cached.depth_hit;
+                }
+                if depth_hit {
+                    TESTED_DEPTH.set((tested_depth, true));
+                }
+                if cbv_total > 0 {
+                    crate::port_cbv::in_place(cbv_total);
+                }
+            } else {
+                let init_now = now;
+                let init_buf = buf_epoch;
+                let mut hit_cursor = [0usize; 16];
+                let mut skip_cbv = 0u32;
+                let mut skip_depth = false;
+                let mut rec_ok = [false; 16];
+                let mut rec_has_tex = [false; 16];
+                let mut rec_has_buf = [false; 16];
+                let mut rec_depth = [false; 16];
+                let mut rec_cbv = [0u32; 16];
+                let mut rec_non_cbv = [0u32; 16];
+                let mut rec_count = [0u32; 16];
+                if entry_quick {
+                    self.direct_rec_scratch.clear();
+                    for g in 0..n_groups {
+                        if direct_groups[g].is_some() && hit_slots[g] == u16::MAX {
+                            rec_ok[g] = true;
+                        }
+                    }
+                }
+                for &(g, e) in &plan.direct {
+                    let Some(dg) = direct_groups[g] else {
+                        continue;
+                    };
+                    if g < n_groups && hit_slots[g] != u16::MAX {
+                        if now == init_now && buf_epoch == init_buf {
+                            let pos = hit_cursor[g];
+                            let cached = &self.direct_groups.slots[usize::from(hit_slots[g])];
+                            if let Some(slot) = cached.entries.get(pos) {
+                                hit_cursor[g] = pos + 1;
+                                skip_cbv = skip_cbv.saturating_add(slot.in_place_cbv);
+                                entry_hits += u32::from(slot.non_cbv);
+                                skip_depth |= slot.depth_hit;
+                                continue;
+                            }
+                        }
+                        hit_slots[g] = u16::MAX;
+                    }
+                    let u = &plan.groups[g].entries[e];
+                    let handle = dg.table + u64::from(u.table_offset_dwords) * 4;
+                    let Some(at) = handle.checked_sub(dg.heap_start) else {
+                        if g < n_groups {
+                            rec_ok[g] = false;
+                        }
+                        continue;
+                    };
+                    let idx = at >> dg.heap_shift;
+                    if idx >= dg.heap_count {
+                        if g < n_groups {
+                            rec_ok[g] = false;
+                        }
+                        continue;
+                    }
+                    let outcome = self.table_entry(
+                        list,
+                        dg.host,
+                        idx as u32,
+                        handle,
+                        u.kind,
+                        dg.kept,
+                        frame,
+                        table_read_now,
+                        tabled_now,
+                        mark_read,
+                        tabled_out,
+                        queue_marks,
+                        entry_quick,
+                        stores,
+                        tested_depth,
+                        &mut now,
+                        &mut buf_epoch,
+                        &mut entry_hits,
+                    );
+                    if g < n_groups && rec_ok[g] {
+                        if now == init_now && buf_epoch == init_buf && let Some(out) = outcome {
+                            self.direct_rec_scratch.push((
+                                g as u8,
+                                CachedDirectSlot {
+                                    index: idx as u32,
+                                    handle,
+                                    words: out.words,
+                                    quick_key: out.quick_key,
+                                    in_place_cbv: out.in_place_cbv,
+                                    non_cbv: out.non_cbv,
+                                    depth_hit: out.depth_hit,
+                                },
+                            ));
+                            rec_has_tex[g] |= out.has_tex;
+                            rec_has_buf[g] |= out.has_buf;
+                            rec_depth[g] |= out.depth_hit;
+                            rec_cbv[g] = rec_cbv[g].saturating_add(out.in_place_cbv);
+                            rec_non_cbv[g] += u32::from(out.non_cbv);
+                            rec_count[g] += 1;
+                        } else {
+                            rec_ok[g] = false;
+                        }
+                    }
+                }
+                if skip_depth {
+                    TESTED_DEPTH.set((tested_depth, true));
+                }
+                if skip_cbv > 0 {
+                    crate::port_cbv::in_place(skip_cbv);
+                }
+                if entry_quick && now == init_now && buf_epoch == init_buf {
+                    for g in 0..n_groups {
+                        if !rec_ok[g] || rec_count[g] == 0 {
+                            continue;
+                        }
+                        let Some(dg) = direct_groups[g] else {
+                            continue;
+                        };
+                        let key = (plan_ptr, g, dg.table, dg.kept, stores, tested_depth);
+                        let host_ptr = std::ptr::from_ref(dg.host) as usize;
+                        self.direct_groups.record(
+                            key,
+                            host_ptr,
+                            part,
+                            frame,
+                            now,
+                            buf_epoch,
+                            rec_has_tex[g],
+                            rec_has_buf[g],
+                            rec_depth[g],
+                            rec_cbv[g],
+                            rec_non_cbv[g],
+                            self.direct_rec_scratch
+                                .iter()
+                                .filter(|&&(rg, _)| usize::from(rg) == g)
+                                .map(|&(_, slot)| slot),
+                        );
+                    }
+                }
             }
             if entry_hits > 0 {
                 memo_count_n(Memo::Entry, true, entry_hits);
@@ -7133,7 +7559,11 @@ impl State {
                 }
                 (table, n, whole.0)
             } else {
-                table_key(table, n, read)
+                let mut whole = RecordHash::default();
+                for k in 0..n {
+                    whole.add(read(table + u64::from(k) * 32));
+                }
+                (table, n, whole.0)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), stores, TESTED_DEPTH.get().0);
@@ -7913,16 +8343,18 @@ impl State {
         }
         // Direct indirect execution:
         // - `Synced` (default after frame 120): skips `indirect_clamp` for
-        //   `DRAW | INDEXED | DISPATCH` on Enhanced-Barriers hosts and emits a
-        //   targeted `COMPUTE_SHADING [| COPY] -> EXECUTE_INDIRECT` buffer
-        //   barrier when unsynced; keeps `MESH` clamped for Scarlett `(n, 0, 0)`
-        //   `ONE_DIM` terrain tessellation and `mesh_split > 1`.
+        //   `DRAW | INDEXED | DISPATCH` and standard `(n, 1, 1)` `MESH` draws
+        //   on Enhanced-Barriers hosts, emitting a targeted
+        //   `COMPUTE_SHADING [| COPY] -> EXECUTE_INDIRECT` buffer barrier when
+        //   unsynced; keeps `MST_DS_*` tessellation (`p.mesh_one_dim`, Scarlett
+        //   `(n, 0, 0, 0)` from `CS_CalcChunkOffsets`) and `mesh_split > 1`
+        //   clamped.
         // - `Unsynced` (`0`/`off`/`auto`): legacy direct execution without sync.
         let direct_mode = indirect_direct_mode();
         let can_direct = match direct_mode {
             DirectIndirect::Off => false,
             DirectIndirect::Synced => {
-                kind != MESH
+                (kind != MESH || !p.mesh_one_dim)
                     && split == 1
                     && list.list.has_enhanced()
                     && arguments.is_multiple_of(4)
@@ -8572,6 +9004,177 @@ impl EntriesReady {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TableEntryOutcome {
+    words: [u32; 3],
+    quick_key: u64,
+    in_place_cbv: u32,
+    non_cbv: bool,
+    has_tex: bool,
+    has_buf: bool,
+    depth_hit: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CachedDirectSlot {
+    index: u32,
+    handle: u64,
+    words: [u32; 3],
+    quick_key: u64,
+    in_place_cbv: u32,
+    non_cbv: bool,
+    depth_hit: bool,
+}
+
+type DirectGroupKey = (usize, usize, u64, bool, bool, usize);
+
+#[derive(Default)]
+struct CachedDirectGroup {
+    valid: bool,
+    key: DirectGroupKey,
+    host_ptr: usize,
+    part: u32,
+    frame: u64,
+    copies: u64,
+    moment: u64,
+    tex_epoch: u64,
+    buf_epoch: u64,
+    has_tex: bool,
+    has_buf: bool,
+    depth_hit: bool,
+    in_place_cbv_total: u32,
+    non_cbv_count: u32,
+    entries: Vec<CachedDirectSlot>,
+}
+
+/// Compact 256-slot direct-mapped cache of validated `plan.direct` descriptor
+/// groups per `State` (~20 KiB, fits in L1/L2 instead of touching the 1 MiB
+/// `entries_ready.map` on consecutive draws sharing direct tables).
+#[derive(Default)]
+struct DirectGroupCache {
+    slots: Vec<CachedDirectGroup>,
+}
+
+impl DirectGroupCache {
+    const SLOTS: usize = 256;
+
+    #[inline]
+    fn slot_index(key: DirectGroupKey) -> usize {
+        let mut h = (key.0 as u64)
+            ^ (key.1 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ key.2.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ ((u64::from(key.3) | (u64::from(key.4) << 1)) << 32)
+            ^ (key.5 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        ((h >> 32) as usize) & (Self::SLOTS - 1)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn validate(
+        &self,
+        key: DirectGroupKey,
+        host_ptr: usize,
+        part: u32,
+        frame: u64,
+        now: MemoStamp,
+        buf_epoch: u64,
+        host: &crate::descriptor::host::HostHeap,
+    ) -> Option<usize> {
+        self.validate_with(key, host_ptr, part, frame, now, buf_epoch, |s| {
+            // SAFETY: descriptor slot in title memory, identical to `read_table_slot_meta`.
+            let words = unsafe { (s.handle as *const [u32; 3]).read_unaligned() };
+            words == s.words
+                && host.slot_quick_matches(s.index, s.quick_key)
+                && crate::descriptor::record_live(s.words[1], s.words[2])
+        })
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn validate_with(
+        &self,
+        key: DirectGroupKey,
+        host_ptr: usize,
+        part: u32,
+        frame: u64,
+        now: MemoStamp,
+        buf_epoch: u64,
+        mut slot_ok: impl FnMut(&CachedDirectSlot) -> bool,
+    ) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let idx = Self::slot_index(key);
+        let e = &self.slots[idx];
+        if !e.valid
+            || e.key != key
+            || e.host_ptr != host_ptr
+            || e.part != part
+            || e.frame != frame
+            || e.copies != now.copies
+            || e.moment != now.moment
+            || (e.has_tex && e.tex_epoch != now.epoch)
+            || (e.has_buf && e.buf_epoch != buf_epoch)
+            || e.entries.is_empty()
+        {
+            return None;
+        }
+        for s in &e.entries {
+            if !slot_ok(s) {
+                return None;
+            }
+        }
+        Some(idx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &mut self,
+        key: DirectGroupKey,
+        host_ptr: usize,
+        part: u32,
+        frame: u64,
+        now: MemoStamp,
+        buf_epoch: u64,
+        has_tex: bool,
+        has_buf: bool,
+        depth_hit: bool,
+        in_place_cbv_total: u32,
+        non_cbv_count: u32,
+        entries: impl Iterator<Item = CachedDirectSlot>,
+    ) {
+        if self.slots.is_empty() {
+            self.slots.resize_with(Self::SLOTS, CachedDirectGroup::default);
+        }
+        let idx = Self::slot_index(key);
+        let e = &mut self.slots[idx];
+        e.entries.clear();
+        e.entries.extend(entries);
+        e.valid = !e.entries.is_empty();
+        e.key = key;
+        e.host_ptr = host_ptr;
+        e.part = part;
+        e.frame = frame;
+        e.copies = now.copies;
+        e.moment = now.moment;
+        e.tex_epoch = now.epoch;
+        e.buf_epoch = buf_epoch;
+        e.has_tex = has_tex;
+        e.has_buf = has_buf;
+        e.depth_hit = depth_hit;
+        e.in_place_cbv_total = in_place_cbv_total;
+        e.non_cbv_count = non_cbv_count;
+    }
+
+    fn clear(&mut self) {
+        for e in &mut self.slots {
+            e.valid = false;
+        }
+    }
+}
+
 type EntryMap = std::collections::HashMap<EntryKey, u64, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
 
 /// Maps of [`EntriesReady`] whose list went, kept for the next to need one
@@ -8795,6 +9398,7 @@ impl RecordHash {
 /// The key of the table of `n` slots at `table` ([`State::tables`]): its
 /// address, its slot count and a hash of the records `read` finds in its
 /// slots.
+#[cfg(test)]
 fn table_key(table: u64, n: u32, read: impl Fn(u64) -> [u32; 3]) -> (u64, u32, u64) {
     let mut whole = RecordHash::default();
     for k in 0..n {
@@ -10445,6 +11049,47 @@ pub(crate) mod checkpoint {
             assert_eq!(roots_hash(&[Root::Table(1)]), roots_hash(&[Root::Table(1), Root::None, Root::None]));
             assert_ne!(roots_hash(&[Root::Table(1)]), roots_hash(&[Root::None, Root::Table(1)]));
             assert_ne!(roots_hash(&[Root::Table(1)]), roots_hash(&[Root::View(1)]));
+        }
+
+        #[test]
+        fn direct_group_cache_validates_epochs_parts_and_slot_changes() {
+            let mut cache = DirectGroupCache::default();
+            let key: DirectGroupKey = (0x1234, 1, 0x8000, true, false, 0);
+            let stamp = MemoStamp { epoch: 10, copies: 3, moment: (5u64 << 32) | 1 };
+            let mut title_slot = [crate::descriptor::VIEW_TAG, 42u32, 7u32];
+            let slot = CachedDirectSlot {
+                index: 12,
+                handle: (&title_slot as *const [u32; 3]) as u64,
+                words: title_slot,
+                quick_key: (7u64 << 32) | 42,
+                in_place_cbv: 256,
+                non_cbv: true,
+                depth_hit: false,
+            };
+            // Buffer-only group ignores texture epoch bumps, catches buffer epoch bumps.
+            cache.record(key, 0x9999, 2, 5, stamp, 20, false, true, false, 256, 1, std::iter::once(slot));
+            let check = |s: &CachedDirectSlot| {
+                // SAFETY: points to live local `title_slot`.
+                unsafe { (s.handle as *const [u32; 3]).read_unaligned() == s.words }
+            };
+            assert!(cache.validate_with(key, 0x9999, 2, 5, stamp, 20, check).is_some());
+            let tex_bumped = MemoStamp { epoch: 11, ..stamp };
+            assert!(cache.validate_with(key, 0x9999, 2, 5, tex_bumped, 20, check).is_some());
+            assert!(cache.validate_with(key, 0x9999, 2, 5, stamp, 21, check).is_none());
+            assert!(cache.validate_with(key, 0x9999, 3, 5, stamp, 20, check).is_none());
+            assert!(cache.validate_with(key, 0x9999, 2, 6, stamp, 20, check).is_none());
+            // Mid-list title descriptor overwrite immediately invalidates the group.
+            title_slot[2] = 8;
+            let _ = std::hint::black_box(title_slot);
+            assert!(cache.validate_with(key, 0x9999, 2, 5, stamp, 20, check).is_none());
+            title_slot[2] = 7;
+            let _ = std::hint::black_box(title_slot);
+            // Texture group catches texture epoch bumps too; `clear()` invalidates without freeing.
+            cache.record(key, 0x9999, 2, 5, stamp, 20, true, false, true, 0, 1, std::iter::once(slot));
+            assert!(cache.validate_with(key, 0x9999, 2, 5, tex_bumped, 20, check).is_none());
+            assert!(cache.validate_with(key, 0x9999, 2, 5, stamp, 21, check).is_some());
+            cache.clear();
+            assert!(cache.validate_with(key, 0x9999, 2, 5, stamp, 20, check).is_none());
         }
     }
 }
