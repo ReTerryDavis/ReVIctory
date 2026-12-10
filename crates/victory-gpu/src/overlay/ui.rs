@@ -376,6 +376,7 @@ pub(crate) enum Action {
 pub(crate) enum Tab {
     #[default]
     Display,
+    Vram,
     Graphics,
     Overlay,
     Keys,
@@ -386,8 +387,9 @@ pub(crate) enum Tab {
 }
 
 #[cfg(test)]
-const TABS: [(Tab, &str); 8] = [
+const TABS: [(Tab, &str); 9] = [
     (Tab::Display, "Display"),
+    (Tab::Vram, "VRAM"),
     (Tab::Graphics, "Graphics"),
     (Tab::Overlay, "Overlay"),
     (Tab::Keys, "Keys"),
@@ -579,6 +581,16 @@ pub(crate) fn gib(bytes: u64) -> f64 {
 
 fn gib_or(bytes: Option<u64>) -> String {
     bytes.map_or_else(|| "N/A".to_owned(), |b| format!("{:.1}", gib(b)))
+}
+
+/// Bytes as the VRAM page shows them: MiB below a GiB (the pipeline library's
+/// file and the shader tables are tens or hundreds of MB), GiB above.
+fn bytes_label(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.2} GiB", gib(bytes))
+    } else {
+        format!("{:.0} MiB", bytes as f64 / (1u64 << 20) as f64)
+    }
 }
 
 /// The video memory lines: the process's use against the system's budget,
@@ -7350,6 +7362,179 @@ fn dev_tab(
 }
 
 // ============================================================================
+// Tab: VRAM & Streaming (budget vs use, categories, a history of samples)
+// ============================================================================
+
+/// The stacked bar of the card's use by category, with the memory policy's
+/// lines marked on it. Its numbers and the history ring behind the graph are
+/// in `overlay::vram_page`; this is the drawing only.
+fn vram_use_bar(ui: &mut egui::Ui, sample: &super::vram_page::Snapshot, target: u64, room: u64, warn: u64) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 0.0, BORDER_SUBTLE);
+    let budget = sample.budget.max(1) as f64;
+    let colors = [ROSE, TEAL, BLUE_ACCENT, VIOLET_ACCENT, white_alpha(120)];
+    let mut x = rect.left();
+    for (i, (_, bytes)) in sample.slices().into_iter().enumerate() {
+        if bytes == 0 || x >= rect.right() {
+            continue;
+        }
+        let width = (rect.width() as f64 * bytes as f64 / budget) as f32;
+        let width = width.min(rect.right() - x);
+        if width >= 0.5 {
+            p.rect_filled(Rect::from_min_size(pos2(x, rect.top()), vec2(width, rect.height())), 0.0, colors[i]);
+            x += width;
+        }
+    }
+    // The policy's lines, left to right: the share the sweep drains to, the
+    // share new textures are made up to, and the share the HUD warns from.
+    for (line, color) in [(target, TEAL), (room, AMBER), (warn, BAD)] {
+        let at = rect.left() + rect.width() * (line as f32 / 100.0).min(1.0);
+        p.line_segment([pos2(at, rect.top() - 1.5), pos2(at, rect.bottom() + 1.5)], Stroke::new(1.5f32, color));
+    }
+}
+
+/// The last samples' card use against the budget each sample was taken under,
+/// one bar per time slice (the peak share of the samples it spans), with the
+/// policy's lines behind them.
+fn vram_history_graph(ui: &mut egui::Ui, history: &super::vram_page::History, target: u64, room: u64, warn: u64) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().max(160.0), 68.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect(rect, 2.0, GLASS_WELL, Stroke::new(1.0f32, BORDER_SUBTLE), StrokeKind::Inside);
+    let inner = rect.shrink(3.0);
+    let bars = ((inner.width() / 3.0) as usize).max(1);
+    let buckets = history.buckets(bars);
+    if buckets.iter().all(|bucket| bucket.ratio_peak.is_none()) {
+        p.text(inner.center(), Align2::CENTER_CENTER, "waiting for the first sample\u{2026}", FontId::proportional(10.0), FAINT);
+        return response;
+    }
+    let y = |percent: f64| inner.bottom() - (percent / 100.0).clamp(0.0, 1.0) as f32 * inner.height();
+    for (line, name, color) in [(target, "drain", TEAL), (room, "room", AMBER), (warn, "warn", BAD)] {
+        let at = y(line as f64);
+        p.line_segment([pos2(inner.left(), at), pos2(inner.right(), at)], Stroke::new(1.0f32, color.gamma_multiply(0.5)));
+        p.text(
+            pos2(inner.left() + 2.0, at - 1.0),
+            Align2::LEFT_BOTTOM,
+            format!("{name} {line}%"),
+            FontId::proportional(8.5),
+            color.gamma_multiply(0.8),
+        );
+    }
+    let slot = inner.width() / buckets.len().max(1) as f32;
+    let width = (slot - 1.0).max(0.75);
+    for (i, bucket) in buckets.iter().enumerate() {
+        // Each bucket is measured against its samples' own budgets, so the
+        // bar is already a share of 100%: no division by another sample's
+        // budget, and an over-budget sample stays at or past the top.
+        let Some(ratio) = bucket.ratio_peak else { continue };
+        let percent = ratio * 100.0;
+        let top = y(percent);
+        let x = inner.left() + i as f32 * slot;
+        let color = if percent >= 100.0 {
+            BAD
+        } else if percent >= warn as f64 {
+            AMBER
+        } else if percent >= target as f64 {
+            ROSE_TEXT
+        } else {
+            TEAL
+        };
+        p.rect_filled(Rect::from_min_max(pos2(x, top), pos2(x + width, inner.bottom())), 0.0, color.gamma_multiply(0.85));
+    }
+    // The budget itself, at the top of the scale.
+    p.line_segment([pos2(inner.left(), inner.top()), pos2(inner.right(), inner.top())], Stroke::new(1.0f32, BORDER_HOVER));
+    response
+}
+
+fn vram_tab(ui: &mut egui::Ui, stats: &Stats, inspector: &mut InspectorInfo) {
+    use super::vram_page;
+
+    let (target, room, warn) = vram_page::policy();
+    let sample = vram_page::snapshot(stats);
+    let history = vram_page::recorded();
+
+    section_label(ui, "Card Budget vs Use");
+    if stats.vram_local.is_some() {
+        let pct = sample.percent();
+        let color = share_color(pct, warn as f64, 100.0);
+        kv(ui, "In use", format!("{:.2} of {:.2} GiB · {pct:.1}% of the budget", gib(sample.used), gib(sample.budget)), color);
+        kv(ui, "Headroom", bytes_label(sample.headroom()), if pct >= warn as f64 { AMBER } else { TEAL });
+        if let Some(reserved) = sample.reserved {
+            kv(ui, "Reserved (DXGI)", bytes_label(reserved), DIM);
+        }
+        vram_use_bar(ui, &sample, target, room, warn);
+        kv(ui, "Policy lines", format!("drain to {target}% · new textures to {room}% · warn from {warn}%"), FAINT);
+        if sample.over_budget() {
+            note(ui, "Over the budget: the system moves the excess to the PC's memory and the card reads it over the bus, which costs frame time.", BAD);
+        }
+        if let Some((others, top)) = &stats.vram_others {
+            kv(ui, "Other programs", format!("{} on the card · {} listed", bytes_label(*others), top.len()), DIM);
+            let names: Vec<&str> = top.iter().map(|(name, _)| name.as_str()).collect();
+            if !names.is_empty() {
+                ui.add(egui::Label::new(RichText::new(names.join(", ")).size(10.0).color(FAINT)).wrap());
+            }
+        }
+    } else {
+        note(ui, "The card's video memory has not answered yet (DXGI's local-memory query); the page fills once the host has an adapter.", AMBER);
+    }
+
+    section_label(ui, "What Holds It");
+    let colors = [ROSE, TEAL, BLUE_ACCENT, VIOLET_ACCENT, white_alpha(120)];
+    let budget = sample.budget.max(1) as f64;
+    for (i, (name, bytes)) in sample.slices().into_iter().enumerate() {
+        let value = if sample.budget == 0 {
+            bytes_label(bytes)
+        } else {
+            format!("{} · {:.1}%", bytes_label(bytes), bytes as f64 * 100.0 / budget)
+        };
+        kv(ui, name, value, colors[i]);
+    }
+
+    section_label(ui, "Kept Beside the Card (not in its budget)");
+    for (name, bytes) in sample.beside() {
+        kv(ui, name, bytes_label(bytes), DIM);
+    }
+    if let Some((working, private)) = vram_page::process_ram() {
+        kv(ui, "Process RAM (copystat)", format!("{} working set · {} private", bytes_label(working), bytes_label(private)), DIM);
+    }
+
+    section_label(ui, &format!("History (last {} samples)", history.capacity()));
+    match history.latest() {
+        Some(latest) => {
+            kv(
+                ui,
+                "Now / peak / mean",
+                format!("{} · {} · {}", bytes_label(latest.used), bytes_label(history.peak()), bytes_label(history.mean())),
+                TEXT,
+            );
+            kv(
+                ui,
+                "Samples",
+                format!("{} of the last {} over {:.1} s with F1 open", history.len(), history.capacity(), history.span_ms() as f64 / 1e3),
+                FAINT,
+            );
+        }
+        None => {
+            let text = format!(
+                "No samples yet: the ring fills while this menu is open, one per presenter sample (about every {} ms).",
+                super::vram_page::sample_interval_ms()
+            );
+            note(ui, &text, DIM);
+        }
+    }
+    let graph = vram_history_graph(ui, &history, target, room, warn);
+    if graph.hovered() {
+        *inspector = InspectorInfo {
+            title: "VRAM history".to_owned(),
+            body: format!(
+                "The card's use on each sample as a share of the budget in force when it was taken (one bar per time slice, the highest share of the samples it spans kept, so a budget drop shows past 100%), behind the memory policy's lines: drain to {target}%, new textures to {room}%, warn from {warn}%. Past the budget the system moves memory to the PC's and the card reads it over the bus."
+            ),
+            reset_entry: None,
+        };
+    }
+}
+
+// ============================================================================
 // F1 Unified Sidebar Hub Menu (Left / Right Side Drawer & Floating Window)
 // ============================================================================
 
@@ -7379,6 +7564,7 @@ impl SidebarGroup {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SidebarPage {
     Display,
+    Vram,
     Graphics,
     Overlay,
     Keys,
@@ -7395,8 +7581,9 @@ enum SidebarPage {
 }
 
 impl SidebarPage {
-    const ALL: [SidebarPage; 14] = [
+    const ALL: [SidebarPage; 15] = [
         SidebarPage::Display,
+        SidebarPage::Vram,
         SidebarPage::Graphics,
         SidebarPage::Overlay,
         SidebarPage::Keys,
@@ -7415,6 +7602,7 @@ impl SidebarPage {
     fn group(self) -> SidebarGroup {
         match self {
             SidebarPage::Display
+            | SidebarPage::Vram
             | SidebarPage::Graphics
             | SidebarPage::Overlay
             | SidebarPage::Keys
@@ -7433,6 +7621,7 @@ impl SidebarPage {
     fn nav_label(self) -> &'static str {
         match self {
             SidebarPage::Display => "Display & FPS",
+            SidebarPage::Vram => "VRAM & Streaming",
             SidebarPage::Graphics => "Graphics Quality",
             SidebarPage::Overlay => "HUD & Overlay",
             SidebarPage::Keys => "Keyboard & Mouse",
@@ -7452,6 +7641,7 @@ impl SidebarPage {
     fn subtitle(self) -> &'static str {
         match self {
             SidebarPage::Display => "Frame rate cap, upscaler, frame generation & ray tracing",
+            SidebarPage::Vram => "Card budget vs use, what holds it & the history of samples",
             SidebarPage::Graphics => "Live quality presets & engine graphics knobs",
             SidebarPage::Overlay => "Controller mod menu, F3 HUD, speedometer & menu layout",
             SidebarPage::Keys => "Rebind the keyboard and mouse keys of each action",
@@ -7471,6 +7661,7 @@ impl SidebarPage {
     fn from_state(state: &MenuState) -> Self {
         match state.tab {
             Tab::Display => SidebarPage::Display,
+            Tab::Vram => SidebarPage::Vram,
             Tab::Graphics => SidebarPage::Graphics,
             Tab::Overlay => SidebarPage::Overlay,
             Tab::Keys => SidebarPage::Keys,
@@ -7492,6 +7683,7 @@ impl SidebarPage {
     fn apply_to_state(self, state: &mut MenuState) {
         match self {
             SidebarPage::Display => state.tab = Tab::Display,
+            SidebarPage::Vram => state.tab = Tab::Vram,
             SidebarPage::Graphics => state.tab = Tab::Graphics,
             SidebarPage::Overlay => state.tab = Tab::Overlay,
             SidebarPage::Keys => state.tab = Tab::Keys,
@@ -7677,6 +7869,11 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
     }
 
     super::feed::set_menu_open(super::overlay_active());
+
+    // The VRAM page's history ring: one sample for each new presenter sample
+    // while the menu is open, so the page is silent and costs nothing while it
+    // is closed.
+    super::vram_page::record(stats);
 
     // Q / E keyboard page cycling across all visible sidebar pages when no text box has focus.
     if !wants_keyboard() && !crate::live::MENU_PASSTHROUGH.get() {
@@ -8060,6 +8257,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                     } else {
                         match state.tab {
                             Tab::Display => display_tab(ui, stats, state, &mut inspector),
+                            Tab::Vram => vram_tab(ui, stats, &mut inspector),
                             Tab::Graphics => graphics_tab(ui, state, &mut inspector),
                             Tab::Overlay => overlay_tab(ui, state, &mut inspector),
                             Tab::Keys => keys_tab(ui, state, &mut inspector),
@@ -8372,6 +8570,7 @@ pub(crate) mod tests {
         // (the F3 HUD, as larp's #3676 leaves `panel_shown` alone), the
         // cheats, the live tunables and the developer telemetry.
         for page in [
+            SidebarPage::Vram,
             SidebarPage::Graphics,
             SidebarPage::Achievements,
             SidebarPage::Player,
