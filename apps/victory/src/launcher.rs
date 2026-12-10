@@ -33,7 +33,7 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
     TerminateJobObject,
 };
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent};
 #[cfg(test)]
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetExitCodeProcess, INFINITE,
@@ -810,6 +810,84 @@ fn starts_again(code: u32) -> bool {
     code == victory_core::restart::AGAIN as u32
 }
 
+/// The hot-page locking plan the **child** of this launch will use, decided
+/// from the environment the launcher constructs for it (`env`) and never from
+/// the launcher's own process environment.
+///
+/// The child's environment is built by [`job_env`] (inherited non-`VICTORY_*`
+/// variables plus the chosen launch settings), so it can differ from the
+/// launcher's: a per-launch override (Extra Settings) can turn hot-page
+/// locking off or change its cap. Reading `std::env` here instead — what
+/// [`victory_gpu::hotlock::raise_launched`] used to do internally — let the
+/// launcher raise a working-set quota for locking the child would not do, or
+/// miss the raise for a child whose settings turned it on.
+fn child_hotlock_plan(env: &BTreeMap<String, (String, String)>) -> victory_gpu::hotlock::Plan {
+    let value = |name: &str| env.get(name).map(|(_, value)| value.as_str());
+    victory_gpu::hotlock::plan_from(
+        value("VICTORY_LOCK_HOT"),
+        value("VICTORY_LOCK_HOT_MAX_MB"),
+        value("VICTORY_LOCK_HOT_MIN_KB"),
+    )
+}
+
+/// The named event the launched game waits on before its first hot-page lock:
+/// created **before** the spawn (so the child cannot miss it) and set by the
+/// launcher **after** its working-set raise. That is what makes the
+/// raise-before-first-lock order deterministic instead of scheduling-
+/// dependent: the child reads the minimum the launcher left, so a block whose
+/// lock is refused is never stranded.
+struct LaunchSignal {
+    handle: HANDLE,
+    name: String,
+}
+
+impl LaunchSignal {
+    fn create() -> Option<Self> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or(0);
+        let name = format!(
+            "Local\\ReVIctoryHotlock-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: a NUL-terminated name, no security attributes, a manual-reset
+        // event that starts unsignalled.
+        let handle = unsafe { CreateEventW(null(), 1, 0, wide.as_ptr()) };
+        if handle.is_null() {
+            // SAFETY: `GetLastError` immediately inspects the `CreateEventW`
+            // result on this thread.
+            let error = unsafe { GetLastError() };
+            tracing::warn!(
+                error,
+                "hot-page locking: could not create the launch signal; the child will use its own bounded wait"
+            );
+            return None;
+        }
+        Some(LaunchSignal { handle, name })
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn set(&self) {
+        // SAFETY: the event handle this struct owns.
+        unsafe { SetEvent(self.handle) };
+    }
+}
+
+impl Drop for LaunchSignal {
+    fn drop(&mut self) {
+        // SAFETY: the event handle this struct owns, closed once.
+        unsafe { CloseHandle(self.handle) };
+    }
+}
+
 fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result<u32> {
     let game = Path::new(&c.exe);
     let dir = game.parent().filter(|p| p.is_dir()).context("The game's executable was not found.")?;
@@ -833,11 +911,41 @@ fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result
         loop {
             let c = next.as_ref().unwrap_or(c);
             let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-            let env = job_env(job, c, dir, &home, &here, stamp)?;
+            let mut env = job_env(job, c, dir, &home, &here, stamp)?;
+            // Hot-page locking: decide the quota from the child's own settings,
+            // name the event it waits on before its first lock, and only then
+            // spawn it.
+            let plan = child_hotlock_plan(&env);
+            let signal = if plan.on() { LaunchSignal::create() } else { None };
+            if let Some(signal) = &signal {
+                env.insert(
+                    "VICTORY_HOTLOCK_SIGNAL".to_owned(),
+                    ("VICTORY_HOTLOCK_SIGNAL".to_owned(), signal.name().to_owned()),
+                );
+            }
             let mut cmd = play_command(c, game, &env, &here)?;
             let out = std::fs::File::create(&log_path)?;
             cmd.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out).creation_flags(CREATE_NO_WINDOW);
             let mut child = cmd.spawn().with_context(|| format!("{} could not be started", job.name()))?;
+            // Opt-in hot-page locking: raise the child's working-set quota from
+            // here, the launcher's own process (the child cannot raise it
+            // itself on this host: ERROR_PRIVILEGE_NOT_HELD 1314). The plan is
+            // the child's effective settings, and the signal is set even when
+            // the raise failed: the child re-reads the quota and takes its own
+            // fallback, it never waits past the bound.
+            if plan.on() {
+                let raised = victory_gpu::hotlock::raise_launched(child.id(), plan);
+                if let Some(signal) = &signal {
+                    signal.set();
+                }
+                if raised {
+                    tracing::info!(
+                        pid = child.id(),
+                        cap_mb = plan.cap_bytes() >> 20,
+                        "hot-page locking: launcher raised the child's quota before its first lock"
+                    );
+                }
+            }
             let code = child.wait()?.code().unwrap_or(-1) as u32;
             // The in-game menu's "Restart game" leaves this code: start again.
             if !starts_again(code) {
@@ -1189,5 +1297,89 @@ mod tests {
         let mut env_on = env_from(&c_on);
         apply_dxr11_standby(&mut env_on, &c_on, true);
         assert_eq!(env_on.get("VICTORY_HW_RT").map(|(_, v)| v.as_str()), Some("1"));
+    }
+
+    /// The environment the launcher constructs for a run (`job_env`'s settings
+    /// half): the chosen launch settings plus anything typed in Extra Settings.
+    fn child_env(c: &Choices) -> BTreeMap<String, (String, String)> {
+        c.settings(false)
+            .into_iter()
+            .map(|(k, v)| (k.to_uppercase(), (k, v)))
+            .collect()
+    }
+
+    /// The defect this fixes: the working-set raise has to use the settings the
+    /// child is actually launched with, not the launcher's own environment. A
+    /// per-launch override that disables hot-page locking in the child must
+    /// also stop the launcher's raise (and a different cap must be the cap the
+    /// raise covers), and the plan the launcher raises for is exactly the plan
+    /// the child computes from the same values.
+    #[test]
+    fn the_quota_raise_plan_is_the_childs_effective_settings() {
+        // Unset in the constructed environment: on by default, for the child
+        // and for the raise alike.
+        let default = child_env(&Choices::default());
+        let plan = child_hotlock_plan(&default);
+        assert!(plan.on(), "hot-page locking is on by default");
+        assert_eq!(plan.cap_bytes(), 512 << 20);
+        assert!(!default.contains_key("VICTORY_LOCK_HOT"));
+
+        // The reviewer's case: Extra Settings turn it off for the child, so the
+        // launcher must not raise a quota for locking that will not happen.
+        let off = child_env(&Choices {
+            extra: "VICTORY_LOCK_HOT=0".into(),
+            ..Choices::default()
+        });
+        assert_eq!(off.get("VICTORY_LOCK_HOT").map(|(_, v)| v.as_str()), Some("0"));
+        assert!(
+            !child_hotlock_plan(&off).on(),
+            "a child-side opt-out must also stop the launcher's raise"
+        );
+
+        // A different cap in the child's settings is the cap the raise covers.
+        let tuned = child_env(&Choices {
+            extra: "VICTORY_LOCK_HOT=1; VICTORY_LOCK_HOT_MAX_MB=128; VICTORY_LOCK_HOT_MIN_KB=8192"
+                .into(),
+            ..Choices::default()
+        });
+        let plan = child_hotlock_plan(&tuned);
+        assert_eq!(plan.cap_bytes(), 128 << 20);
+        assert_eq!(plan.smallest_block(), 8192 << 10);
+
+        // And the plan used for the raise is equal to the plan the child's own
+        // `hotlock` computes from those same values (`plan_from` is shared).
+        let child_plan = victory_gpu::hotlock::plan_from(
+            tuned.get("VICTORY_LOCK_HOT").map(|(_, v)| v.as_str()),
+            tuned.get("VICTORY_LOCK_HOT_MAX_MB").map(|(_, v)| v.as_str()),
+            tuned.get("VICTORY_LOCK_HOT_MIN_KB").map(|(_, v)| v.as_str()),
+        );
+        assert_eq!(plan, child_plan);
+    }
+
+    /// The launcher creates the launch signal before the spawn and sets it
+    /// after the raise, so the child's wait (bounded) ends only then; this pins
+    /// the kernel object the child opens by the name it is handed.
+    #[test]
+    fn the_launch_signal_is_named_created_and_set() {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::OpenEventW;
+        let signal = LaunchSignal::create().expect("CreateEventW");
+        assert!(signal.name().starts_with("Local\\ReVIctoryHotlock-"));
+        let wide: Vec<u16> = signal.name().encode_utf16().chain(Some(0)).collect();
+        // SAFETY: the NUL-terminated name above; SYNCHRONIZE (0x0010_0000).
+        let opened = unsafe { OpenEventW(0x0010_0000, 0, wide.as_ptr()) };
+        assert!(!opened.is_null(), "the child opens the signal by the name it is given");
+        // Before the launcher sets it the child must not see it as signalled.
+        // SAFETY: the event handle opened above; a zero-time query.
+        assert_ne!(unsafe { WaitForSingleObject(opened, 0) }, WAIT_OBJECT_0);
+        signal.set();
+        // SAFETY: the event handle opened above; a zero-time query.
+        assert_eq!(
+            unsafe { WaitForSingleObject(opened, 0) },
+            WAIT_OBJECT_0,
+            "the launcher sets the signal once its raise is done"
+        );
+        // SAFETY: the handle opened above, closed once.
+        unsafe { CloseHandle(opened) };
     }
 }

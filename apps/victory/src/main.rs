@@ -497,6 +497,13 @@ fn parse_jobs(value: &str) -> Result<usize, &'static str> {
 }
 
 fn main() -> Result<()> {
+    // Hot-page locking helper mode (`VICTORY_HOTLOCK_RAISE`): an external
+    // process asks this build to raise its working set, because a process's
+    // own raise is refused with ERROR_PRIVILEGE_NOT_HELD (1314) on this host
+    // even with SeIncreaseWorkingSetPrivilege enabled. Exit before any setup.
+    if let Some(code) = victory_gpu::hotlock::run_helper_from_env() {
+        std::process::exit(code);
+    }
     #[cfg(windows)]
     let agility_local = agility::init();
     victory_core::logging::init("info");
