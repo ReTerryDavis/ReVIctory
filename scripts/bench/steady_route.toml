@@ -1,0 +1,61 @@
+# Steady gate with an elevated, fixed-direction glide and held stick input.
+# Use the same save for both arms.
+auto_enter_world = true
+world_settle_s = 8.0
+hour = 12
+minute = 0
+weather = 0
+
+[[step]]
+type = "wait_world"
+press_a = true
+timeout_s = 240.0
+settle_s = 8.0
+
+[[step]]
+type = "env"
+hour = 12
+minute = 0
+weather = 0
+
+[[step]]
+type = "free_player"
+exit_vehicle = true
+free_move_s = 2.0
+
+[[step]]
+type = "wait"
+seconds = 1.5
+
+[[step]]
+type = "free_player"
+exit_vehicle = true
+free_move_s = 1.5
+
+[[step]]
+type = "wait"
+seconds = 1.5
+
+[[step]]
+type = "measure"
+name = "steady_idle"
+settle_s = 2.0
+seconds = 8.0
+
+[[step]]
+type = "glide"
+name = "steady_glide"
+x = -2396.0
+y = -5665.7
+z = 3.8
+direction = "x+"
+z_offset = 8.0
+speed = 1.5
+seconds = 40.0
+settle_s = 0.0
+keep_input = true
+measure = true
+exit_vehicle = true
+
+[[step]]
+type = "exit"

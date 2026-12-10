@@ -51,14 +51,26 @@ param(
     [int]$WarmMinRuns = 1,
     [int]$FreshPipelines = 5,
     [double]$NoisePct = 0.5,
-    [switch]$SelfTest,
+    # The go/no-go gate: one measured run per arm, no warm-ups.
+[switch]$Quick,
+[switch]$SelfTest,
     [switch]$ParseOnly,
+    # Literal log text proving arm B applied the treatment.
+    [string]$RequireCandidateLine,
     [string]$CacheDir,
     [string]$DataDir,
     [string]$LogDir,
     [string]$Tag = 'ab'
 )
 $ErrorActionPreference = 'Stop'
+
+# The go/no-go gate (AGENTS.md): one run per arm and no warm-up runs.
+if ($Quick) {
+    $Runs = 1
+    $WarmTries = 0
+    $WarmMinRuns = 0
+    Write-Host 'Quick gate: one measured run per arm, no warm-up (see AGENTS.md).' -ForegroundColor Yellow
+}
 
 # ------------------------------------------------------------ scorer rules --
 # These are pure functions over logs and rows: the run does the I/O, -SelfTest
@@ -69,7 +81,7 @@ $ErrorActionPreference = 'Stop'
 # hitch signs (pipe_making, compile waits, slow pipelines, screen waits) are
 # scoped to the measured spot windows so boot/loading compiles do not falsely
 # disqualify warm runs.
-function Get-RunHealth([string]$Text) {
+function Get-RunHealth([string]$Text, [string]$CandidateLine) {
     $scoped = $Text
     if ($Text -match 'BENCH_SPOT_START') {
         $inSpot = $false
@@ -91,10 +103,17 @@ function Get-RunHealth([string]$Text) {
     foreach ($m in [regex]::Matches($scoped, 'pipe_making=(\d+)')) {
         $pipeMaking += [int]$m.Groups[1].Value
     }
+    $measuredFresh = 0
+    foreach ($m in [regex]::Matches($scoped, 'BENCH_SPOT_END.*fresh_compiles=(\d+)')) {
+        $measuredFresh += [int]$m.Groups[1].Value
+    }
     $fresh = [regex]::Matches($Text, '(\d+) compiled fresh')
     [PSCustomObject]@{
         # -1: the log does not say (an older build; the other signs decide).
         Fresh         = if ($fresh.Count -gt 0) { [int]$fresh[$fresh.Count - 1].Groups[1].Value } else { -1 }
+        CandidateEngaged = -not $CandidateLine -or $Text.Contains($CandidateLine, [StringComparison]::Ordinal)
+        MeasuredFresh = $measuredFresh
+        InvalidSpots  = ([regex]::Matches($Text, 'BENCH_SPOT_INVALID')).Count
         PipeMaking    = $pipeMaking
         CompileWaits  = ([regex]::Matches($scoped, 'pipeline compile wait stalled frame')).Count
         SlowPipelines = ([regex]::Matches($scoped, 'host pipeline took long to make')).Count
@@ -103,9 +122,12 @@ function Get-RunHealth([string]$Text) {
 }
 
 # Whether a run's log is free of pipeline building, and why not when it is not.
-function Test-RunMeasurable($Health, [int]$FreshLimit) {
+function Test-RunMeasurable($Health, [int]$FreshLimit, [switch]$RequireEngaged) {
     $freshOk = ($Health.Fresh -lt 0) -or ($Health.Fresh -le $FreshLimit)
     $why = @()
+    if ($RequireEngaged -and -not $Health.CandidateEngaged) { $why += 'required candidate log line missing' }
+    if ($Health.MeasuredFresh -gt 0) { $why += "$($Health.MeasuredFresh) pipeline compile(s) during measured spots" }
+    if ($Health.InvalidSpots -gt 0) { $why += "$($Health.InvalidSpots) invalid benchmark spot(s)" }
     if (-not $freshOk) { $why += "$($Health.Fresh) host pipelines compiled fresh (limit $FreshLimit)" }
     if ($Health.PipeMaking -gt 0) { $why += "pipe_making=$($Health.PipeMaking) in the log" }
     if ($Health.CompileWaits -gt 0) { $why += "$($Health.CompileWaits) pipeline compile wait(s)" }
@@ -202,8 +224,26 @@ host pipelines since the start: 3 compiled fresh
 '@
     $manyFresh = "host pipelines since the start, by where their code came from: 9 compiled fresh"
 
+    Add-SelfCheck $checks 'candidate marker is literal and required only for treatment' {
+        $health = Get-RunHealth 'feature=0' 'feature=[on]'
+        if ((Test-RunMeasurable $health 0 -RequireEngaged).Ok) { throw 'accepted inactive treatment' }
+        if (-not (Test-RunMeasurable $health 0).Ok) { throw 'rejected baseline' }
+        $health = Get-RunHealth 'feature=[on]' 'feature=[on]'
+        (Test-RunMeasurable $health 0 -RequireEngaged).Ok
+    }
+
     Add-SelfCheck $checks 'a clean run is measurable' {
         (Test-RunMeasurable (Get-RunHealth $clean) 5).Ok
+    }
+    Add-SelfCheck $checks 'an invalid walk disqualifies a run with a valid idle spot' {
+        $log = "BENCH_SPOT_START spot=steady_idle`nBENCH_SPOT_END spot=steady_idle`nBENCH_SPOT_INVALID spot=steady_walk"
+        $health = Test-RunMeasurable (Get-RunHealth $log) 5
+        (-not $health.Ok) -and ($health.Reason -match 'invalid benchmark spot')
+    }
+    Add-SelfCheck $checks 'one fresh compile in a measured spot rejects an otherwise clean run' {
+        $log = "BENCH_SPOT_START spot=steady_glide`nBENCH_SPOT_END spot=steady_glide fresh_compiles=1"
+        $health = Test-RunMeasurable (Get-RunHealth $log) 5
+        (-not $health.Ok) -and ($health.Reason -match 'compile.*during measured spots')
     }
     Add-SelfCheck $checks 'a run with pipe_making is left out' {
         -not (Test-RunMeasurable (Get-RunHealth $warm) 5).Ok
@@ -357,7 +397,7 @@ function Invoke-Bench([hashtable]$more, [string]$name) {
         if ($text -match 'Benchmark summary:\s*(.+\.log)') { $log = $Matches[1].Trim() }
     }
     $logText = if ($log -and (Test-Path -LiteralPath $log)) { Get-Content -Raw -LiteralPath $log } else { '' }
-    $health = Get-RunHealth $logText
+    $health = Get-RunHealth $logText $RequireCandidateLine
     $json = if ($score -and (Test-Path -LiteralPath $score)) { Get-Content -Raw -LiteralPath $score | ConvertFrom-Json } else { $null }
     if ($json) { $json | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $outDir "$name.scorecard.json") }
     [PSCustomObject]@{ Name = $name; Fresh = $health.Fresh; Health = $health; Log = $log; Scorecard = $json }
@@ -395,7 +435,7 @@ if (-not $ParseOnly) {
             $more = if ($arm -eq 'A') { $A } else { $B }
             Write-Host "Measured run $($i + 1)/$Runs, arm $arm" -ForegroundColor Cyan
             $r = Invoke-Bench $more "run$($i + 1)-$arm"
-            $measure = Test-RunMeasurable $r.Health $FreshPipelines
+            $measure = Test-RunMeasurable $r.Health $FreshPipelines -RequireEngaged:($arm -eq 'B' -and [bool]$RequireCandidateLine)
             $r | Add-Member -NotePropertyName Arm -NotePropertyValue $arm
             $r | Add-Member -NotePropertyName Pair -NotePropertyValue ($i + 1)
             $r | Add-Member -NotePropertyName First -NotePropertyValue ($arm -eq $order[0])
@@ -418,8 +458,8 @@ if (-not $ParseOnly) {
             # still leave pipeline-building runs out.
             $log = if ($json.log) { [string]$json.log } else { $null }
             $logText = if ($log -and (Test-Path -LiteralPath $log)) { Get-Content -Raw -LiteralPath $log } else { '' }
-            $health = Get-RunHealth $logText
-            $measure = Test-RunMeasurable $health $FreshPipelines
+            $health = Get-RunHealth $logText $RequireCandidateLine
+            $measure = Test-RunMeasurable $health $FreshPipelines -RequireEngaged:($arm -eq 'B' -and [bool]$RequireCandidateLine)
             $name = $file.BaseName -replace '\.scorecard$', ''
             $results[$arm].Add([PSCustomObject]@{
                 Name      = $name
@@ -455,7 +495,13 @@ foreach ($arm in @('A', 'B')) {
             }
             $fpsVal = if ($null -ne $spot.avg_fps) { [double]$spot.avg_fps } else { [double]$spot.fps.avg }
             $agg[$arm][$key].Fps.Add($fpsVal)
-            $agg[$arm][$key].P95.Add([double]$spot.frame_ms.p95)
+            $exactP95 = $spot.PSObject.Properties['p95_ms']
+            $p95 = if ($null -ne $exactP95 -and $null -ne $exactP95.Value) {
+                [double]$exactP95.Value
+            } else {
+                [double]$spot.frame_ms.p95
+            }
+            $agg[$arm][$key].P95.Add($p95)
         }
     }
 }
