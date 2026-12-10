@@ -12,10 +12,12 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use egui::emath::TSTransform;
 use egui::epaint::{CornerRadius, Mesh, Shadow};
 use egui::{Align, Align2, Color32, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 
 use super::feed::TitleKnob;
+use super::layout::{HudElement, HudElementLayout, HudLayout};
 use crate::live::{Entry, HudCorner, HudStyle, Kind, MenuLayout};
 use victory_core::bindings::{self, Action as BindAction, Bindings};
 use victory_core::pad::VK_ESCAPE;
@@ -1038,9 +1040,36 @@ fn hud_identity_shadowed(ui: &mut egui::Ui, stats: &Stats, shadow_a: f32) {
     }
 }
 
+/// The visual transform that moves and scales one HUD element's drawing around
+/// its `pivot` (its top-left in points), or `None` when the element is at its
+/// built-in slot and size: the old drawing path then runs with no extra scope.
+fn element_scope(element: HudElement, layout: &HudLayout, pivot: Pos2) -> Option<TSTransform> {
+    let value = layout.get(element);
+    (!value.is_identity()).then(|| value.layer_transform(pivot))
+}
+
+/// Draws one F3 HUD element with its per-element layout transform from the F1
+/// editor ([`super::layout`]): the element is moved by its x/y offset and
+/// scaled around its top-left, while its slot in the HUD does not move. An
+/// untouched element draws exactly as it always did (no extra scope).
+fn hud_element<R>(ui: &mut egui::Ui, element: HudElement, layout: &HudLayout, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    match element_scope(element, layout, ui.cursor().min) {
+        Some(transform) => ui.with_visual_transform(transform, add).inner,
+        None => add(ui),
+    }
+}
+
 /// Layout D (default): Frameless — zero box/border/background, sharp left
 /// accent ticks, crisp shadowed monospace telemetry, and unframed amber sparkline.
-fn hud_frameless(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, show_cpu_ram: bool, show_dev: bool) {
+fn hud_frameless(
+    ui: &mut egui::Ui,
+    stats: &Stats,
+    opacity: f32,
+    show_graph: bool,
+    show_cpu_ram: bool,
+    show_dev: bool,
+    layout: &HudLayout,
+) {
     let shadow_a = (0.60 + 0.36 * opacity).clamp(0.50, 0.96);
     let (fps, real) = shown_rate(stats);
     let fps_col = fps_color(fps);
@@ -1053,30 +1082,34 @@ fn hud_frameless(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: boo
         ui.spacing_mut().item_spacing.y = 3.0;
 
         // Row 1: Primary FPS + frametime + 1% low / real FPS with sharp 3px accent tick.
-        let (r, _) = ui.allocate_exact_size(vec2(246.0, 26.0), Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(Rect::from_min_size(pos2(r.left(), r.top() + 2.0), vec2(3.0, r.height() - 4.0)), 0.0, ROSE);
-        let cy = r.center().y;
-        let mut x = r.left() + 10.0;
-        let fps_str = format!("{fps:.0}");
-        let r_fps = shadow_text(p, pos2(x, cy), &fps_str, FontId::monospace(23.0), fps_col, shadow_a);
-        x = r_fps.right() + 5.0;
-        let r_unit = shadow_text(p, pos2(x, cy + 2.0), "FPS", FontId::monospace(10.5), ROSE_TEXT, shadow_a);
-        x = r_unit.right() + 9.0;
-        let ms_str = format!("{:.1} ms", stats.frame_ms);
-        let r_ms = shadow_text(p, pos2(x, cy + 1.0), &ms_str, FontId::monospace(12.0), TEXT, shadow_a);
-        x = r_ms.right() + 7.0;
-        let sub = match real {
-            Some(ref r_txt) => format!("· {r_txt}"),
-            None => format!("· 1% {:.0}", stats.low1_fps),
-        };
-        shadow_text(p, pos2(x, cy + 1.5), &sub, FontId::monospace(10.5), SUBTEXT, shadow_a);
+        hud_element(ui, HudElement::Fps, layout, |ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(246.0, 26.0), Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(Rect::from_min_size(pos2(r.left(), r.top() + 2.0), vec2(3.0, r.height() - 4.0)), 0.0, ROSE);
+            let cy = r.center().y;
+            let mut x = r.left() + 10.0;
+            let fps_str = format!("{fps:.0}");
+            let r_fps = shadow_text(p, pos2(x, cy), &fps_str, FontId::monospace(23.0), fps_col, shadow_a);
+            x = r_fps.right() + 5.0;
+            let r_unit = shadow_text(p, pos2(x, cy + 2.0), "FPS", FontId::monospace(10.5), ROSE_TEXT, shadow_a);
+            x = r_unit.right() + 9.0;
+            let ms_str = format!("{:.1} ms", stats.frame_ms);
+            let r_ms = shadow_text(p, pos2(x, cy + 1.0), &ms_str, FontId::monospace(12.0), TEXT, shadow_a);
+            x = r_ms.right() + 7.0;
+            let sub = match real {
+                Some(ref r_txt) => format!("· {r_txt}"),
+                None => format!("· 1% {:.0}", stats.low1_fps),
+            };
+            shadow_text(p, pos2(x, cy + 1.5), &sub, FontId::monospace(10.5), SUBTEXT, shadow_a);
+        });
 
         // Optional inline frameless sparkline.
         if show_graph {
-            ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                graph(ui, stats, 178.0, 22.0, false, false);
+            hud_element(ui, HudElement::Graph, layout, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    graph(ui, stats, 178.0, 22.0, false, false);
+                });
             });
         }
 
@@ -1094,26 +1127,30 @@ fn hud_frameless(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: boo
             }
         };
 
-        meter(
-            ui,
-            if stats.card_busy >= 90.0 { gpu_col } else { TEAL },
-            "GPU",
-            format!("{:.0}%", stats.card_busy),
-            gpu_col,
-            format!("{:.1} ms", stats.card_ms),
-            SUBTEXT,
-        );
-
-        if let Some((used, budget)) = stats.vram_local {
+        hud_element(ui, HudElement::Gpu, layout, |ui| {
             meter(
                 ui,
-                if vram_pct >= vram_warn { vram_col } else { ROSE },
-                "VRAM",
-                format!("{:.1} / {:.1} GB", gib(used), gib(budget)),
-                vram_col,
-                format!("{vram_pct:.0}%"),
-                DIM,
+                if stats.card_busy >= 90.0 { gpu_col } else { TEAL },
+                "GPU",
+                format!("{:.0}%", stats.card_busy),
+                gpu_col,
+                format!("{:.1} ms", stats.card_ms),
+                SUBTEXT,
             );
+        });
+
+        if let Some((used, budget)) = stats.vram_local {
+            hud_element(ui, HudElement::Vram, layout, |ui| {
+                meter(
+                    ui,
+                    if vram_pct >= vram_warn { vram_col } else { ROSE },
+                    "VRAM",
+                    format!("{:.1} / {:.1} GB", gib(used), gib(budget)),
+                    vram_col,
+                    format!("{vram_pct:.0}%"),
+                    DIM,
+                );
+            });
         }
 
         if show_cpu_ram {
@@ -1123,38 +1160,52 @@ fn hud_frameless(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: boo
             } else {
                 String::new()
             };
-            meter(ui, BORDER_HOVER, "CPU", format!("{:.0}%", stats.cpu_pct), cpu_col, ram_str, SUBTEXT);
+            hud_element(ui, HudElement::CpuRam, layout, |ui| {
+                meter(ui, BORDER_HOVER, "CPU", format!("{:.0}%", stats.cpu_pct), cpu_col, ram_str, SUBTEXT);
+            });
         }
 
         if show_dev {
-            if let Some(t) = stats.translators {
-                let late_col = if t.late_lists >= 1.0 { AMBER } else { SUBTEXT };
-                meter(
-                    ui,
-                    AMBER,
-                    "DEV",
-                    format!("Sub {:.1}ms", stats.submit_ms),
-                    if stats.submit_ms > 30.0 { AMBER } else { TEXT },
-                    format!("Late {:.1} · {:.0}ms", t.late_lists, t.latest_ms),
-                    late_col,
-                );
-            } else {
-                meter(ui, AMBER, "DEV", format!("Sub {:.1}ms", stats.submit_ms), TEXT, String::new(), DIM);
-            }
+            hud_element(ui, HudElement::Dev, layout, |ui| {
+                if let Some(t) = stats.translators {
+                    let late_col = if t.late_lists >= 1.0 { AMBER } else { SUBTEXT };
+                    meter(
+                        ui,
+                        AMBER,
+                        "DEV",
+                        format!("Sub {:.1}ms", stats.submit_ms),
+                        if stats.submit_ms > 30.0 { AMBER } else { TEXT },
+                        format!("Late {:.1} · {:.0}ms", t.late_lists, t.latest_ms),
+                        late_col,
+                    );
+                } else {
+                    meter(ui, AMBER, "DEV", format!("Sub {:.1}ms", stats.submit_ms), TEXT, String::new(), DIM);
+                }
+            });
         }
 
         if stats.pipelines_making > 0 {
-            meter(ui, AMBER, "PSO", format!("{} compiling", stats.pipelines_making), AMBER, String::new(), DIM);
+            hud_element(ui, HudElement::Pso, layout, |ui| {
+                meter(ui, AMBER, "PSO", format!("{} compiling", stats.pipelines_making), AMBER, String::new(), DIM);
+            });
         }
 
         // What the run is: appended below the numbers, which keep their places.
         ui.add_space(2.0);
-        hud_identity_shadowed(ui, stats, shadow_a);
+        hud_element(ui, HudElement::Identity, layout, |ui| hud_identity_shadowed(ui, stats, shadow_a));
     });
 }
 
 /// Layout A: Compact Bar — sharp horizontal Tactical Slate segmented strip with 3px left amber bar.
-fn hud_ticker(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, show_cpu_ram: bool, show_dev: bool) {
+fn hud_ticker(
+    ui: &mut egui::Ui,
+    stats: &Stats,
+    opacity: f32,
+    show_graph: bool,
+    show_cpu_ram: bool,
+    show_dev: bool,
+    layout: &HudLayout,
+) {
     let bg = rgba_f(11, 12, 15, opacity);
     let (fps, real) = shown_rate(stats);
     let sep = |ui: &mut egui::Ui| {
@@ -1170,59 +1221,73 @@ fn hud_ticker(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, 
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 9.0;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(RichText::new(format!("{fps:.0}")).size(18.0).strong().monospace().color(fps_color(fps)));
-                    ui.label(RichText::new("FPS").size(10.0).strong().monospace().color(ROSE_TEXT));
-                    if let Some(real) = real {
-                        ui.label(RichText::new(format!("({real})")).size(10.0).monospace().color(DIM));
-                    }
+                hud_element(ui, HudElement::Fps, layout, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(RichText::new(format!("{fps:.0}")).size(18.0).strong().monospace().color(fps_color(fps)));
+                        ui.label(RichText::new("FPS").size(10.0).strong().monospace().color(ROSE_TEXT));
+                        if let Some(real) = real {
+                            ui.label(RichText::new(format!("({real})")).size(10.0).monospace().color(DIM));
+                        }
+                    });
+                    sep(ui);
+                    ui.label(RichText::new(format!("{:.1} ms", stats.frame_ms)).size(11.5).strong().monospace().color(TEXT));
+                    ui.label(RichText::new(format!("1% {:.0}", stats.low1_fps)).size(10.5).monospace().color(DIM));
                 });
-                sep(ui);
-                ui.label(RichText::new(format!("{:.1} ms", stats.frame_ms)).size(11.5).strong().monospace().color(TEXT));
-                ui.label(RichText::new(format!("1% {:.0}", stats.low1_fps)).size(10.5).monospace().color(DIM));
                 if show_graph {
-                    graph(ui, stats, 82.0, 19.0, false, false);
+                    hud_element(ui, HudElement::Graph, layout, |ui| {
+                        graph(ui, stats, 82.0, 19.0, false, false);
+                    });
                 }
-                sep(ui);
                 let gpu_col = share_color(stats.card_busy, 90.0, 99.0);
-                ui.label(RichText::new("GPU").size(10.0).monospace().color(DIM));
-                ui.label(RichText::new(format!("{:.0}%", stats.card_busy)).size(11.5).strong().monospace().color(gpu_col));
+                hud_element(ui, HudElement::Gpu, layout, |ui| {
+                    sep(ui);
+                    ui.label(RichText::new("GPU").size(10.0).monospace().color(DIM));
+                    ui.label(RichText::new(format!("{:.0}%", stats.card_busy)).size(11.5).strong().monospace().color(gpu_col));
+                });
                 if show_cpu_ram {
-                    ui.label(RichText::new("CPU").size(10.0).monospace().color(DIM));
-                    ui.label(RichText::new(format!("{:.0}%", stats.cpu_pct)).size(11.5).strong().monospace().color(TEXT));
+                    hud_element(ui, HudElement::CpuRam, layout, |ui| {
+                        ui.label(RichText::new("CPU").size(10.0).monospace().color(DIM));
+                        ui.label(RichText::new(format!("{:.0}%", stats.cpu_pct)).size(11.5).strong().monospace().color(TEXT));
+                    });
                 }
                 if let Some((used, budget)) = stats.vram_local {
                     let pct = used as f64 * 100.0 / budget.max(1) as f64;
                     let warn = crate::vram::warn_percent() as f64;
-                    ui.label(RichText::new("VRAM").size(10.0).monospace().color(DIM));
-                    ui.label(
-                        RichText::new(format!("{:.1}/{:.1}G", gib(used), gib(budget)))
-                            .size(11.5)
-                            .strong()
-                            .monospace()
-                            .color(share_color(pct, warn, 100.0)),
-                    );
+                    hud_element(ui, HudElement::Vram, layout, |ui| {
+                        ui.label(RichText::new("VRAM").size(10.0).monospace().color(DIM));
+                        ui.label(
+                            RichText::new(format!("{:.1}/{:.1}G", gib(used), gib(budget)))
+                                .size(11.5)
+                                .strong()
+                                .monospace()
+                                .color(share_color(pct, warn, 100.0)),
+                        );
+                    });
                 }
                 if show_dev {
-                    sep(ui);
-                    ui.label(RichText::new(format!("Sub {:.1}ms", stats.submit_ms)).size(10.0).monospace().color(DIM));
-                    if let Some(t) = stats.translators {
-                        ui.label(
-                            RichText::new(format!("Late {:.1}", t.late_lists))
-                                .size(10.0)
-                                .monospace()
-                                .color(if t.late_lists >= 1.0 { AMBER } else { DIM }),
-                        );
-                    }
-                    for message in memory_warnings(stats) {
+                    hud_element(ui, HudElement::Dev, layout, |ui| {
                         sep(ui);
-                        ui.label(RichText::new(message).size(9.5).monospace().color(ROSE));
-                    }
+                        ui.label(RichText::new(format!("Sub {:.1}ms", stats.submit_ms)).size(10.0).monospace().color(DIM));
+                        if let Some(t) = stats.translators {
+                            ui.label(
+                                RichText::new(format!("Late {:.1}", t.late_lists))
+                                    .size(10.0)
+                                    .monospace()
+                                    .color(if t.late_lists >= 1.0 { AMBER } else { DIM }),
+                            );
+                        }
+                        for message in memory_warnings(stats) {
+                            sep(ui);
+                            ui.label(RichText::new(message).size(9.5).monospace().color(ROSE));
+                        }
+                    });
                 }
                 if stats.pipelines_making > 0 {
-                    sep(ui);
-                    ui.label(RichText::new(format!("PSO {}", stats.pipelines_making)).size(10.0).strong().monospace().color(AMBER));
+                    hud_element(ui, HudElement::Pso, layout, |ui| {
+                        sep(ui);
+                        ui.label(RichText::new(format!("PSO {}", stats.pipelines_making)).size(10.0).strong().monospace().color(AMBER));
+                    });
                 }
             });
         })
@@ -1292,7 +1357,15 @@ mod warning_tests {
     }
 }
 /// Layout B: Telemetry Card — sharp Tactical Slate vertical card with 3px left amber stripe.
-fn hud_card(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, show_cpu_ram: bool, show_dev: bool) {
+fn hud_card(
+    ui: &mut egui::Ui,
+    stats: &Stats,
+    opacity: f32,
+    show_graph: bool,
+    show_cpu_ram: bool,
+    show_dev: bool,
+    layout: &HudLayout,
+) {
     let bg = rgba_f(11, 12, 15, opacity);
     let resp = egui::Frame::new()
         .fill(bg)
@@ -1302,76 +1375,92 @@ fn hud_card(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, sh
         .show(ui, |ui| {
             ui.set_width(226.0);
             ui.spacing_mut().item_spacing.y = 4.0;
-            ui.horizontal(|ui| {
-                let (fps, real) = shown_rate(stats);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        ui.label(RichText::new(format!("{fps:.0}")).size(26.0).strong().monospace().color(fps_color(fps)));
-                        ui.label(RichText::new("FPS").size(10.0).strong().monospace().color(ROSE_TEXT));
-                    });
-                    let sub = real.unwrap_or_else(|| format!("1% {:.0} · {}p", stats.low1_fps, stats.size.1));
-                    ui.label(RichText::new(sub).size(10.0).monospace().color(DIM));
-                });
-                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            hud_element(ui, HudElement::Fps, layout, |ui| {
+                ui.horizontal(|ui| {
+                    let (fps, real) = shown_rate(stats);
                     ui.vertical(|ui| {
-                        ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                            ui.label(RichText::new(format!("{:.1} ms", stats.frame_ms)).size(12.5).strong().monospace().color(TEXT));
-                            ui.label(RichText::new(format!("p90 {:.0} · max {:.0}", stats.p90_ms, stats.max_ms)).size(9.5).monospace().color(DIM));
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.label(RichText::new(format!("{fps:.0}")).size(26.0).strong().monospace().color(fps_color(fps)));
+                            ui.label(RichText::new("FPS").size(10.0).strong().monospace().color(ROSE_TEXT));
+                        });
+                        let sub = real.unwrap_or_else(|| format!("1% {:.0} · {}p", stats.low1_fps, stats.size.1));
+                        ui.label(RichText::new(sub).size(10.0).monospace().color(DIM));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        ui.vertical(|ui| {
+                            ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                                ui.label(RichText::new(format!("{:.1} ms", stats.frame_ms)).size(12.5).strong().monospace().color(TEXT));
+                                ui.label(RichText::new(format!("p90 {:.0} · max {:.0}", stats.p90_ms, stats.max_ms)).size(9.5).monospace().color(DIM));
+                            });
                         });
                     });
                 });
             });
             if show_graph {
-                graph(ui, stats, ui.available_width(), 32.0, true, false);
+                hud_element(ui, HudElement::Graph, layout, |ui| {
+                    graph(ui, stats, ui.available_width(), 32.0, true, false);
+                });
             }
             let gpu_col = share_color(stats.card_busy, 90.0, 99.0);
-            kv(ui, "GPU", format!("{:.0}% · {:.1} ms", stats.card_busy, stats.card_ms), gpu_col);
-            bar(ui, stats.card_busy / 100.0, if stats.card_busy >= 90.0 { gpu_col } else { TEAL }, 2.5);
+            hud_element(ui, HudElement::Gpu, layout, |ui| {
+                kv(ui, "GPU", format!("{:.0}% · {:.1} ms", stats.card_busy, stats.card_ms), gpu_col);
+                bar(ui, stats.card_busy / 100.0, if stats.card_busy >= 90.0 { gpu_col } else { TEAL }, 2.5);
+            });
             if let Some((used, budget)) = stats.vram_local {
                 let pct = used as f64 * 100.0 / budget.max(1) as f64;
                 let warn = crate::vram::warn_percent() as f64;
                 let col = share_color(pct, warn, 100.0);
-                kv(ui, "VRAM", format!("{:.1} / {:.1} GB · {pct:.0}%", gib(used), gib(budget)), col);
-                bar(ui, pct / 100.0, if pct >= warn { col } else { ROSE }, 2.5);
+                hud_element(ui, HudElement::Vram, layout, |ui| {
+                    kv(ui, "VRAM", format!("{:.1} / {:.1} GB · {pct:.0}%", gib(used), gib(budget)), col);
+                    bar(ui, pct / 100.0, if pct >= warn { col } else { ROSE }, 2.5);
+                });
             }
             if show_cpu_ram {
-                hairline(ui);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("CPU").size(10.5).color(DIM));
-                    ui.label(RichText::new(format!("{:.0}%", stats.cpu_pct)).size(10.5).strong().monospace().color(TEXT));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if stats.ram_total > 0 {
-                            ui.label(RichText::new(format!("{:.1}G", gib(stats.ram_used))).size(10.5).strong().monospace().color(TEXT));
-                            ui.label(RichText::new("RAM").size(10.5).color(DIM));
-                        }
+                hud_element(ui, HudElement::CpuRam, layout, |ui| {
+                    hairline(ui);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("CPU").size(10.5).color(DIM));
+                        ui.label(RichText::new(format!("{:.0}%", stats.cpu_pct)).size(10.5).strong().monospace().color(TEXT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if stats.ram_total > 0 {
+                                ui.label(RichText::new(format!("{:.1}G", gib(stats.ram_used))).size(10.5).strong().monospace().color(TEXT));
+                                ui.label(RichText::new("RAM").size(10.5).color(DIM));
+                            }
+                        });
                     });
                 });
             }
             if show_dev {
-                hairline(ui);
-                kv(ui, "Submit", format!("{:.1} ms", stats.submit_ms), if stats.submit_ms > 30.0 { AMBER } else { SUBTEXT });
-                if let Some(t) = stats.translators {
-                    kv(ui, "Late lists", format!("{:.1} · {:.0} ms", t.late_lists, t.latest_ms), if t.late_lists >= 1.0 { AMBER } else { SUBTEXT });
-                }
-                for message in memory_warnings(stats) {
-                    ui.label(RichText::new(message).size(9.5).monospace().color(ROSE));
-                }
+                hud_element(ui, HudElement::Dev, layout, |ui| {
+                    hairline(ui);
+                    kv(ui, "Submit", format!("{:.1} ms", stats.submit_ms), if stats.submit_ms > 30.0 { AMBER } else { SUBTEXT });
+                    if let Some(t) = stats.translators {
+                        kv(ui, "Late lists", format!("{:.1} · {:.0} ms", t.late_lists, t.latest_ms), if t.late_lists >= 1.0 { AMBER } else { SUBTEXT });
+                    }
+                    for message in memory_warnings(stats) {
+                        ui.label(RichText::new(message).size(9.5).monospace().color(ROSE));
+                    }
+                });
             }
             if stats.pipelines_making > 0 {
-                kv(ui, "Pipelines", format!("{} compiling", stats.pipelines_making), AMBER);
+                hud_element(ui, HudElement::Pso, layout, |ui| {
+                    kv(ui, "Pipelines", format!("{} compiling", stats.pipelines_making), AMBER);
+                });
             }
             // What the run is, under the numbers, which keep their places.
-            hairline(ui);
-            hud_identity(ui, stats);
+            hud_element(ui, HudElement::Identity, layout, |ui| {
+                hairline(ui);
+                hud_identity(ui, stats);
+            });
         })
         .response;
     ui.painter().rect_filled(Rect::from_min_size(resp.rect.min, vec2(3.0, resp.rect.height())), 0.0, ROSE);
 }
 
 /// Layout C: Compact Badge — sharp single-line tactical FPS & VRAM readout.
-fn hud_pill(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool) {
+fn hud_pill(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, layout: &HudLayout) {
     let bg = rgba_f(11, 12, 15, opacity);
     let (fps, _) = shown_rate(stats);
     let resp = egui::Frame::new()
@@ -1382,18 +1471,27 @@ fn hud_pill(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    ui.label(RichText::new(format!("{fps:.0}")).size(15.5).strong().monospace().color(fps_color(fps)));
-                    ui.label(RichText::new("FPS").size(9.5).strong().monospace().color(ROSE_TEXT));
+                hud_element(ui, HudElement::Fps, layout, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.label(RichText::new(format!("{fps:.0}")).size(15.5).strong().monospace().color(fps_color(fps)));
+                        ui.label(RichText::new("FPS").size(9.5).strong().monospace().color(ROSE_TEXT));
+                        // The frame time belongs to the FPS readout: inside its
+                        // group, so moving/scaling FPS takes the milliseconds too.
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(RichText::new(format!("{:.1}ms", stats.frame_ms)).size(10.5).monospace().color(SUBTEXT));
+                    });
                 });
                 if show_graph {
-                    graph(ui, stats, 60.0, 15.0, false, false);
+                    hud_element(ui, HudElement::Graph, layout, |ui| {
+                        graph(ui, stats, 60.0, 15.0, false, false);
+                    });
                 }
-                ui.label(RichText::new(format!("{:.1}ms", stats.frame_ms)).size(10.5).monospace().color(SUBTEXT));
                 if let Some((used, budget)) = stats.vram_local {
                     let pct = used as f64 * 100.0 / budget.max(1) as f64;
-                    pill_badge(ui, &format!("VRAM {pct:.0}%"), ROSE_SOFT, ROSE_TEXT);
+                    hud_element(ui, HudElement::Vram, layout, |ui| {
+                        pill_badge(ui, &format!("VRAM {pct:.0}%"), ROSE_SOFT, ROSE_TEXT);
+                    });
                 }
             });
         })
@@ -1410,16 +1508,17 @@ pub(crate) fn hud(ctx: &egui::Context, stats: &Stats) {
     let show_cpu_ram = crate::live::HUD_SHOW_CPU_RAM.get();
     let show_dev = crate::live::HUD_SHOW_DEV.get();
     let (anchor, offset) = hud_anchor(corner, style == HudStyle::Ticker);
+    let layout = super::layout::hud_layout();
 
     egui::Area::new(egui::Id::new("victory hud"))
         .anchor(anchor, offset)
         .interactable(false)
         .order(egui::Order::Background)
         .show(ctx, |ui| match style {
-            HudStyle::Frameless => hud_frameless(ui, stats, opacity, show_graph, show_cpu_ram, show_dev),
-            HudStyle::Ticker => hud_ticker(ui, stats, opacity, show_graph, show_cpu_ram, show_dev),
-            HudStyle::Card => hud_card(ui, stats, opacity, show_graph, show_cpu_ram, show_dev),
-            HudStyle::Pill => hud_pill(ui, stats, opacity, show_graph),
+            HudStyle::Frameless => hud_frameless(ui, stats, opacity, show_graph, show_cpu_ram, show_dev, &layout),
+            HudStyle::Ticker => hud_ticker(ui, stats, opacity, show_graph, show_cpu_ram, show_dev, &layout),
+            HudStyle::Card => hud_card(ui, stats, opacity, show_graph, show_cpu_ram, show_dev, &layout),
+            HudStyle::Pill => hud_pill(ui, stats, opacity, show_graph, &layout),
         });
 }
 
@@ -2804,6 +2903,14 @@ fn hud_corner_reset(_: &mut MenuState) {
     crate::live::set_hud_corner(crate::live::hud_corner_start());
 }
 
+fn hud_elements_changed(_: &MenuState) -> bool {
+    super::layout::hud_layout() != super::layout::start_layout()
+}
+
+fn hud_elements_reset(_: &mut MenuState) {
+    super::layout::restore_start();
+}
+
 fn pipeline_banner_changed(_: &MenuState) -> bool {
     super::pipeline_banner_enabled() != super::pipeline_banner_start()
 }
@@ -2894,6 +3001,7 @@ fn page_reset_items(page: SidebarPage) -> Vec<ResetItem> {
             items.extend([
                 ResetItem::Custom { label: "F3 HUD layout", changed: hud_style_changed, reset: hud_style_reset },
                 ResetItem::Custom { label: "F3 HUD corner", changed: hud_corner_changed, reset: hud_corner_reset },
+                ResetItem::Custom { label: "F3 HUD elements", changed: hud_elements_changed, reset: hud_elements_reset },
                 ResetItem::Custom {
                     label: "Pipeline compile banner",
                     changed: pipeline_banner_changed,
@@ -3586,6 +3694,111 @@ fn graphics_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspec
 // Tab 3: Overlay (F3 HUD Style, Position, Opacity, Scale, Metrics & Tabs)
 // ============================================================================
 
+/// Folds one layout editor widget's response into the frame's edit state:
+/// whether a value changed, whether the gesture ended (so the settings are
+/// written once), and whether a drag or a text edit is still in progress.
+fn note_edit(response: &egui::Response, changed: &mut bool, finished: &mut bool, editing: &mut bool) {
+    *changed |= response.changed();
+    *finished |= response.drag_stopped() || response.lost_focus();
+    *editing |= response.dragged() || response.has_focus();
+}
+
+/// The F3 HUD's per-element layout editor: move (x/y offset) and scale any one
+/// element, or put one (or every one) back to its built-in slot and size. The
+/// values are kept in `overlay.txt` (`hud_layout`) and compose with the global
+/// HUD scale above.
+///
+/// A drag changes the values on every frame but only writes them to
+/// `overlay.txt` once, when the gesture ends, so dragging does not rewrite the
+/// whole settings file on the UI path.
+fn hud_element_layout_editor(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
+    section_label(ui, "F3 HUD Element Layout");
+    note(
+        ui,
+        "Move (x/y, points at 1080 lines) and scale any single F3 HUD element. The global HUD scale above applies on top of these values.",
+        DIM,
+    );
+    let current = super::layout::hud_layout();
+    let mut editing = false;
+    for element in HudElement::ALL {
+        let mut value = current.get(element);
+        let mut changed = false;
+        let mut finished = false;
+        let mut reset_one = false;
+        let key = format!("overlay.hud_element.{}", element.key());
+        let active = glass_row(ui, state, &key, element.label(), None, None, !value.is_identity(), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                note_edit(
+                    &ui.add(
+                        egui::DragValue::new(&mut value.offset.x)
+                            .speed(0.5)
+                            .range(-HudElementLayout::MAX_OFFSET..=HudElementLayout::MAX_OFFSET)
+                            .prefix("x ")
+                            .max_decimals(1),
+                    ),
+                    &mut changed,
+                    &mut finished,
+                    &mut editing,
+                );
+                note_edit(
+                    &ui.add(
+                        egui::DragValue::new(&mut value.offset.y)
+                            .speed(0.5)
+                            .range(-HudElementLayout::MAX_OFFSET..=HudElementLayout::MAX_OFFSET)
+                            .prefix("y ")
+                            .max_decimals(1),
+                    ),
+                    &mut changed,
+                    &mut finished,
+                    &mut editing,
+                );
+                note_edit(
+                    &ui.add(
+                        egui::DragValue::new(&mut value.scale)
+                            .speed(0.01)
+                            .range(HudElementLayout::MIN_SCALE..=HudElementLayout::MAX_SCALE)
+                            .prefix("× ")
+                            .max_decimals(2),
+                    ),
+                    &mut changed,
+                    &mut finished,
+                    &mut editing,
+                );
+                if chip_button(ui, "↺", false, true).on_hover_text("Reset this element").clicked() {
+                    reset_one = true;
+                }
+            });
+        });
+        if active {
+            *inspector = InspectorInfo {
+                title: format!("F3 HUD · {}", element.label()),
+                body: format!(
+                    "Moves the {} element by x/y points (at 1080 lines) and scales it around its own top-left; the other elements keep their slots. Saved in overlay.txt as hud_layout. The global HUD scale (VICTORY_OVERLAY_SCALE) multiplies both values, so the per-element layout composes with it.",
+                    element.label()
+                ),
+                reset_entry: None,
+            };
+        }
+        if reset_one {
+            // A reset is not a drag: it is kept at once, in one write.
+            super::layout::reset_element(element);
+        } else if changed {
+            // One drag frame, in memory only.
+            super::layout::set_element(element, value);
+        }
+        if finished {
+            // The gesture ended: one write for the whole drag or typed value.
+            super::layout::finish_edit();
+        }
+    }
+    super::layout::set_editing(editing);
+    ui.add_space(3.0);
+    if chip_button(ui, "Reset every element", false, !super::layout::hud_layout().is_identity()).clicked() {
+        super::layout::reset();
+    }
+}
+
 fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
     section_label(ui, "Controller Mod Menu");
 
@@ -3779,6 +3992,8 @@ fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspect
 
     entry_row_by_name(ui, state, "VICTORY_HUD_OPACITY", None, inspector);
     entry_row_by_name(ui, state, "VICTORY_OVERLAY_SCALE", None, inspector);
+
+    hud_element_layout_editor(ui, state, inspector);
 
     section_label(ui, "F3 HUD Metrics");
     entry_row_by_name(ui, state, "VICTORY_HUD_GRAPH", None, inspector);
@@ -7653,6 +7868,10 @@ fn paint_drag_grip(ui: &mut egui::Ui, hovered: bool) {
 /// grouped left navigation sidebar (System / Trainer / Developer, zero nested sub-tabs),
 /// and full-height right workspace. Supports Left/Right docked drawers and Floating Window.
 pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, ambient_on: bool, actions: &mut Vec<Action>) -> bool {
+    // A layout drag edits in memory and writes overlay.txt once when it ends;
+    // if the menu frame ends with no gesture, any pending edit is kept now (so
+    // a drag cut short by closing the menu is not lost).
+    super::layout::begin_menu_frame();
     let mut open = true;
     let screen = ctx.content_rect();
     let layout = crate::live::menu_layout();
@@ -8256,6 +8475,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                 }
             }
         });
+    super::layout::finish_edit_if_idle();
     let _ = &mut open;
     open
 }
@@ -8472,13 +8692,14 @@ pub(crate) mod tests {
             }
         }
         // Test all 4 F3 HUD layout modes directly.
+        let layout = HudLayout::new();
         for style in HudStyle::ALL {
             let out = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::Area::new(egui::Id::new(("test hud", style as u8))).show(ctx, |ui| match style {
-                    HudStyle::Frameless => hud_frameless(ui, &stats, 0.85, true, true, true),
-                    HudStyle::Ticker => hud_ticker(ui, &stats, 0.85, true, true, true),
-                    HudStyle::Card => hud_card(ui, &stats, 0.85, true, true, true),
-                    HudStyle::Pill => hud_pill(ui, &stats, 0.85, true),
+                    HudStyle::Frameless => hud_frameless(ui, &stats, 0.85, true, true, true, &layout),
+                    HudStyle::Ticker => hud_ticker(ui, &stats, 0.85, true, true, true, &layout),
+                    HudStyle::Card => hud_card(ui, &stats, 0.85, true, true, true, &layout),
+                    HudStyle::Pill => hud_pill(ui, &stats, 0.85, true, &layout),
                 });
             });
             assert!(!out.shapes.is_empty());
@@ -8499,6 +8720,97 @@ pub(crate) mod tests {
         assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Achievements), crate::achieve::enabled());
         assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Tunables), crate::live::DEV_MODE.get());
         assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Dev), crate::live::DEV_MODE.get());
+    }
+
+    /// The text shapes one F3 HUD style paints, with their positions in points,
+    /// drawn at a non-default global HUD scale (`pixels_per_point` = 1.5, as
+    /// `VICTORY_OVERLAY_SCALE=1.5` paints it).
+    fn hud_style_texts(style: HudStyle, layout: &HudLayout) -> Vec<(String, Pos2)> {
+        const GLOBAL_SCALE: f32 = 1.5;
+        let ctx = egui::Context::default();
+        apply_style(&ctx);
+        let stats = sample_stats();
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0) / GLOBAL_SCALE)),
+            ..Default::default()
+        };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(GLOBAL_SCALE);
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| match style {
+                HudStyle::Frameless => hud_frameless(ui, &stats, 0.85, true, true, true, layout),
+                HudStyle::Ticker => hud_ticker(ui, &stats, 0.85, true, true, true, layout),
+                HudStyle::Card => hud_card(ui, &stats, 0.85, true, true, true, layout),
+                HudStyle::Pill => hud_pill(ui, &stats, 0.85, true, layout),
+            });
+        });
+        assert_eq!(out.pixels_per_point, GLOBAL_SCALE, "the global HUD scale was not applied");
+        fn collect(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((text.galley.job.text.clone(), text.pos)),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, out)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    /// Every position the style paints `text` at (a shadowed text is painted
+    /// more than once).
+    fn text_positions(texts: &[(String, Pos2)], text: &str) -> Vec<Pos2> {
+        texts.iter().filter(|(t, _)| t == text).map(|(_, pos)| *pos).collect()
+    }
+
+    #[test]
+    fn moving_the_fps_element_takes_the_frame_time_with_it_in_every_hud_style() {
+        // The Compact Badge used to draw its frame-time text outside the FPS
+        // group, so moving FPS left the milliseconds behind.
+        let offset = vec2(12.0, -6.0);
+        for style in HudStyle::ALL {
+            let built_in = hud_style_texts(style, &HudLayout::new());
+            let mut layout = HudLayout::new();
+            layout.set(HudElement::Fps, HudElementLayout { offset, scale: 1.0 });
+            let moved = hud_style_texts(style, &layout);
+
+            let frame_time = match style {
+                HudStyle::Pill => "31.8ms",
+                _ => "31.8 ms",
+            };
+            for text in ["FPS", frame_time] {
+                let before = text_positions(&built_in, text);
+                let after = text_positions(&moved, text);
+                assert!(!before.is_empty(), "{style:?} draws no {text:?} text; texts: {built_in:?}");
+                assert_eq!(after.len(), before.len(), "{style:?} paints a different number of {text:?} texts");
+                for (before, after) in before.iter().zip(&after) {
+                    let delta = *after - *before;
+                    assert!(
+                        (delta.x - offset.x).abs() < 1e-3 && (delta.y - offset.y).abs() < 1e-3,
+                        "{style:?}: {text:?} moved by {delta:?}, not {offset:?} (it is outside the FPS group)"
+                    );
+                }
+            }
+            // The rest of the HUD keeps its slot: only the FPS group moves.
+            let vram = |texts: &[(String, Pos2)]| texts.iter().find(|(t, _)| t.starts_with("VRAM")).map(|(_, pos)| *pos);
+            assert_eq!(vram(&built_in), vram(&moved), "{style:?}: VRAM moved with the FPS element");
+        }
+    }
+
+    #[test]
+    fn an_untouched_element_takes_the_old_drawing_path() {
+        let layout = HudLayout::new();
+        let pivot = Pos2::new(40.0, 50.0);
+        for element in HudElement::ALL {
+            assert_eq!(element_scope(element, &layout, pivot), None, "{} took an extra scope", element.key());
+        }
+        // Moving one element scopes only that element; the others stay direct.
+        let mut moved = HudLayout::new();
+        moved.set(HudElement::Gpu, HudElementLayout { offset: vec2(3.0, 4.0), scale: 1.0 });
+        assert_eq!(element_scope(HudElement::Fps, &moved, pivot), None);
+        let transform = element_scope(HudElement::Gpu, &moved, pivot).expect("a moved element must be scoped");
+        assert_eq!(transform.mul_pos(pivot), pivot + vec2(3.0, 4.0));
     }
 
     #[test]
