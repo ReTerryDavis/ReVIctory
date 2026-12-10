@@ -22,6 +22,7 @@
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::sync::Mutex;
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
@@ -69,8 +70,21 @@ const MANIFEST: &str = "manifest";
 const READABLE: usize = 100;
 
 /// Every save operation, so none sees another's half-made version.
+///
+/// On Windows the F1 menu's Saves page also moves this folder (its archive
+/// import backs the saves up, then swaps the folder), so both sides take one
+/// lock: `victory_gpu::overlay::saves::save_lock` is that lock, and every
+/// operation here takes it through [`saves_lock`]. Elsewhere there is no
+/// overlay and no archive worker, so the module keeps its own lock.
+#[cfg(not(windows))]
 static SAVES: Mutex<()> = Mutex::new(());
 
+#[cfg(windows)]
+fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+    victory_gpu::overlay::saves::save_lock()
+}
+
+#[cfg(not(windows))]
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -711,6 +725,19 @@ static DELETE: u8 = 0;
 static READ: u8 = 0;
 static SUBMIT: u8 = 0;
 
+/// Tells the F1 menu's Saves page where the active profile's saves are and
+/// which folder the game keeps save archives in (beside the executable): the
+/// menu exports to and imports from there, and cannot ask the HLE modules
+/// itself. Best effort: a run without a mapped title image simply leaves the
+/// archive folder beside the saves.
+#[cfg(windows)]
+fn tell_overlay(saves: &Path) {
+    let game = runtime::main_image()
+        .and_then(runtime::image_path)
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    victory_gpu::overlay::saves::set_dirs(saves.to_path_buf(), game);
+}
+
 extern "system" fn initialize_async(
     _: This,
     user: *const c_void,
@@ -719,6 +746,8 @@ extern "system" fn initialize_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let saves = xuser::saves_dir_for(user).unwrap_or_else(|| runtime::title().saves());
+    #[cfg(windows)]
+    tell_overlay(&saves);
     let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
         Err(NO_ACCESS)
     } else {
