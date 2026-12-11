@@ -2339,6 +2339,46 @@ pub(crate) fn remapped(at: usize, len: usize) {
     ranges.push((start, end));
 }
 
+/// Batch version of [`remapped`] taking `REMAPPED` once for all overlapping runs.
+pub(crate) fn remapped_batch(spans: &[(usize, usize)]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const MOST: usize = 1 << 17;
+    let s0 = SPANNED[0].load(Relaxed);
+    let s1 = SPANNED[1].load(Relaxed);
+    let mut matching: Vec<(u64, u64)> = Vec::new();
+    for &(at, len) in spans {
+        if len == 0 {
+            continue;
+        }
+        let (start, end) = (at as u64, at.saturating_add(len) as u64);
+        if end <= s0 || start >= s1 {
+            continue;
+        }
+        matching.push((start, end));
+    }
+    if matching.is_empty() {
+        return;
+    }
+    let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    STALE[1].fetch_add(matching.len() as u64, Relaxed);
+    for (start, end) in matching {
+        if let Some(last) = ranges.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+            continue;
+        }
+        if ranges.len() >= MOST {
+            join(&mut ranges);
+            if ranges.len() >= MOST {
+                STALE[2].fetch_add(ranges.len() as u64, Relaxed);
+                ranges.clear();
+            }
+        }
+        ranges.push((start, end));
+    }
+}
+
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
 /// several threads map and write, some 5,000 ranges a frame, the same
 /// textures' over and over, and each was looked up).
@@ -5617,6 +5657,12 @@ impl HostHeap {
         self.buffers.part::<PARTS>(part)
     }
 
+    /// Whether `slot` is currently marked as a buffer view in this heap.
+    #[inline]
+    pub(crate) fn is_buffer_slot(&self, slot: u32) -> bool {
+        self.buffers.contains(slot)
+    }
+
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
@@ -7192,10 +7238,10 @@ impl HostHeap {
     }
 
     /// [`HostHeap::mirror`] from the heap buffer pass itself (`for_draw = true`,
-    /// without re-marking `self.changed` since the pass immediately records the
-    /// slot's new range in the same pass).
-    pub(crate) fn mirror_for_pass(&self, index: u32, handle: u64) -> Option<View> {
-        self.mirror_inner(index, handle, true, false, false)
+    /// Zero-clone mirror for `heap_buffer_pass`: passes `&View` directly to `f`
+    /// without re-marking `self.changed` or cloning the `View` enum (~12k calls/frame).
+    pub(crate) fn mirror_for_pass_with<R>(&self, index: u32, handle: u64, f: impl FnOnce(&View) -> R) -> Option<R> {
+        self.mirror_inner(index, handle, true, false, false).map(|v| f(&v))
     }
 
     fn mirror_inner(&self, index: u32, handle: u64, for_draw: bool, note_change: bool, tabled_read: bool) -> Option<View> {
@@ -7861,6 +7907,20 @@ impl HostHeap {
         (words, already, meta)
     }
 
+    /// Fast read-only check that host slot `index` still mirrors descriptor
+    /// record `key = (generation << 32) | i` (`Acquire` ordering), without
+    /// touching `table_read`, `tabled`, or `marks`.
+    #[inline]
+    pub(crate) fn slot_quick_matches(&self, index: u32, key: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        quick_mirror()
+            && index < self.count
+            && self
+                .slot_meta
+                .get(index as usize)
+                .is_some_and(|m| m.quick.load(Acquire) == key)
+    }
+
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn read_table_slot_and_check(
@@ -7987,6 +8047,25 @@ impl HostHeap {
         if let Some(meta) = self.slot_meta.get(index as usize) {
             meta.quick.store(key, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// Lock-free check that title slot `index` is already mirrored from record
+    /// `key` (and `quick_mirror()` is enabled).
+    #[inline]
+    pub(crate) fn quick_matches(&self, index: u32, key: u64) -> bool {
+        quick_mirror()
+            && self
+                .slot_meta
+                .get(index as usize)
+                .is_some_and(|m| m.quick.load(std::sync::atomic::Ordering::Acquire) == key)
+    }
+
+    /// Lock-free check that host slot `index` still keeps `buffer` alive.
+    #[inline]
+    pub(crate) fn kept_matches(&self, index: u32, buffer: &ID3D12Resource) -> bool {
+        self.kept
+            .get(index as usize)
+            .is_some_and(|raw| raw.load(std::sync::atomic::Ordering::Acquire) == windows::core::Interface::as_raw(buffer))
     }
 
     /// Whether slot `index` is backed by a made host descriptor (tests).

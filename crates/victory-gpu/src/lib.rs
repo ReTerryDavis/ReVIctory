@@ -216,26 +216,33 @@ pub fn bench_sample_end() -> Vec<f64> {
 #[cfg(windows)]
 pub use memory::ready_ahead as title_memory_ready_ahead;
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+pub use inplace::{
+    title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_soft_views_batch,
+    title_memory_view, title_memory_views_batch,
+};
 #[cfg(windows)]
 pub use soft::{
-    Coming, SoftHooks, soft_counts, soft_pages_level, soft_told, title_memory_asking, title_memory_coming,
+    Coming, SOFT_BATCH_ABORTED, SoftHooks, soft_abort_on_coming, soft_counts, soft_pages_level,
+    soft_told, title_memory_asking, title_memory_coming,
     title_memory_coming_raced, title_memory_leaving, title_memory_soft, title_memory_soft_batch,
     title_memory_soft_clear_bit, title_memory_soft_mapped, title_memory_soft_shown, title_memory_there,
-    title_memory_unchanged, use_soft_pages, use_soft_pages_batch,
+    title_memory_unchanged, use_soft_pages, use_soft_pages_batch, use_soft_pages_visit,
 };
 /// DirectStorage's bytes are at an address the title sees them at (counts,
 /// diagnostics builds: `late`).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use late::landed as title_memory_landed;
 #[cfg(windows)]
+pub use safecopy::read_bytes as safe_read_bytes;
+#[cfg(windows)]
 pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable};
 #[cfg(windows)]
 pub use texback::waiting_now as texback_waiting;
 #[cfg(windows)]
 pub use watch::{
-    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_reading_of,
-    title_memory_remapped, title_memory_remapping, title_memory_remapping_of, title_memory_remapping_of_ranges,
-    title_memory_splitting, title_memory_unmapping, title_memory_watched, title_memory_written,
-    title_memory_gpu_only, title_memory_streamed, title_memory_write_combined, writing as kernel_will_write,
+    kernel_writing, pages_written_beside, title_memory_allocated, title_memory_freed, title_memory_reading,
+    title_memory_reading_of, title_memory_remapped, title_memory_remapping, title_memory_remapping_of,
+    title_memory_remapping_of_ranges, title_memory_soft_remapped_batch, title_memory_splitting,
+    title_memory_unmapping, title_memory_watched, title_memory_written, title_memory_gpu_only,
+    title_memory_streamed, title_memory_write_combined, writing as kernel_will_write,
 };

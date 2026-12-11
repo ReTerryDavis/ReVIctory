@@ -788,7 +788,10 @@ impl<'a> Lower<'a> {
             // so no plain product of two finite factors (0 times -1 is -0).
             // A value times itself is never -0. (Lesloo/longroad 630bdb4.)
             let exact = form == LegacyMul::Exact && bits & super::super::rdna::ZERO_SIGN != 0;
-            if a == b || !exact && (fa && fb || not_zero(self, a) || not_zero(self, b)) {
+            if a == b
+                || self.s.m.strip(a) == self.s.m.strip(b)
+                || !exact && (fa && fb || not_zero(self, a) || not_zero(self, b))
+            {
                 if fm != 0 {
                     self.s.m.set_flags(m, fm);
                 }
@@ -826,7 +829,11 @@ impl<'a> Lower<'a> {
                     let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
                     let z = self.s.m.bin(c, Bin::Or, az, bz);
                     self.s.zero_tests += 1;
-                    return self.s.m.select(c, z, zero, m);
+                    let r = self.s.m.select(c, z, zero, m);
+                    if !exact && let V::Inst(i) = r {
+                        self.s.m.legacy.insert(i);
+                    }
+                    return r;
                 }
                 _ => {
                     let (a, b) = (self.unary(6, a), self.unary(6, b));
@@ -835,7 +842,11 @@ impl<'a> Lower<'a> {
             };
             let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
             self.s.zero_tests += 1;
-            return self.s.m.select(c, z, zero, m);
+            let r = self.s.m.select(c, z, zero, m);
+            if !exact && let V::Inst(i) = r {
+                self.s.m.legacy.insert(i);
+            }
+            return r;
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
@@ -853,6 +864,41 @@ impl<'a> Lower<'a> {
             return Ok(self.s.m.bool(b == Bool::TRUE));
         }
         if let Some(&v) = self.bools.get(&(at, b)) {
+            return Ok(v);
+        }
+        // When an ROBDD blows up exponentially on an interleaved SALU mask
+        // circuit (`bdd_size >= 12`), lower the equivalent compact `BoolExpr`
+        // gate DAG directly instead of materializing hundreds of `select i1`s.
+        if let Some(expr) = self.x.st.bools.expr_if_large(b, 12) {
+            let v = match expr {
+                crate::structure::BoolExpr::Not(a) => {
+                    let a = self.boolean(a, at)?;
+                    let t = self.s.m.bool(true);
+                    self.s.m.bin(at, Bin::Xor, a, t)
+                }
+                crate::structure::BoolExpr::And(a, c) => {
+                    let a = self.boolean(a, at)?;
+                    let c = self.boolean(c, at)?;
+                    self.s.m.bin(at, Bin::And, a, c)
+                }
+                crate::structure::BoolExpr::Or(a, c) => {
+                    let a = self.boolean(a, at)?;
+                    let c = self.boolean(c, at)?;
+                    self.s.m.bin(at, Bin::Or, a, c)
+                }
+                crate::structure::BoolExpr::Xor(a, c) => {
+                    let a = self.boolean(a, at)?;
+                    let c = self.boolean(c, at)?;
+                    self.s.m.bin(at, Bin::Xor, a, c)
+                }
+                crate::structure::BoolExpr::Ite(c, t, f) => {
+                    let c = self.boolean(c, at)?;
+                    let t = self.boolean(t, at)?;
+                    let f = self.boolean(f, at)?;
+                    self.s.m.select(at, c, t, f)
+                }
+            };
+            self.bools.insert((at, b), v);
             return Ok(v);
         }
         let (atom, lo, hi) = self.x.st.bools.node(b).expect("not a constant");
@@ -1578,16 +1624,16 @@ impl<'a> Lower<'a> {
         }
         // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
         // writes only vertex n and primitive n, so maxima past the lanes are
-        // never reached: they come down to the lane count when the outputs
-        // do not fit.
+        // never reached: clamp them unconditionally to the lane count so both
+        // PSV0/DXIL maxima and the fallback emitIndices pass stay bounded.
         use super::super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
+        mesh.max_vertices = mesh.max_vertices.min(threads);
+        mesh.max_primitives = mesh.max_primitives.min(threads);
         let (outputs, prims) = (&self.s.outputs, &self.s.prims);
         let fits = |m: super::super::shader::Mesh| {
             mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
         };
         if !fits(mesh) {
-            mesh.max_vertices = mesh.max_vertices.min(threads);
-            mesh.max_primitives = mesh.max_primitives.min(threads);
             // Still too much at 128 vertices (the ped and spatter programs'
             // 20 rows of 32-bit outputs, which the console exports as 15
             // with f16 pairs): the console group runs as MESH_SPLIT host
@@ -1597,8 +1643,8 @@ impl<'a> Lower<'a> {
                 max_vertices: 3 * MESH_QUARTER,
                 ..mesh
             };
-            let split = !fits(mesh) && mesh.max_vertices == 4 * MESH_QUARTER && mesh_split_on() && fits(quarters);
-            let over = !split && !fits(mesh);
+            let split = mesh.max_vertices == 4 * MESH_QUARTER && mesh_split_on() && fits(quarters);
+            let over = !split;
             if split {
                 mesh = quarters;
                 self.mesh_split = MESH_SPLIT;
@@ -1613,8 +1659,8 @@ impl<'a> Lower<'a> {
             if over && std::env::var_os("VICTORY_MESH_OUTPUT_STRICT").is_some() {
                 return Err("a mesh shader whose outputs pass the host's 32 KiB");
             }
-            self.s.mesh = Some(mesh);
         }
+        self.s.mesh = Some(mesh);
         Ok(())
     }
 
@@ -1656,45 +1702,93 @@ impl<'a> Lower<'a> {
         (self.s.m.bin(c, Bin::Sub, v, less), mine)
     }
 
-    pub(super) fn mesh_prologue(&mut self, mesh: super::super::shader::Mesh) -> Result<(), Why> {
+    pub(super) fn mesh_prologue(&mut self, mesh: super::super::shader::Mesh) {
         let threads = self.s.threads.expect("mesh")[0];
-        let e = self.s.entry;
-        let void = self.s.t.void;
         let (v, p) = (
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
+        self.emit_mesh_counts(v, p, threads > mesh.max_primitives);
+    }
+
+    /// Emits `setMeshOutputCounts(nv, np)` and initializes primitive indices up
+    /// to `np` (`<= threads` after `mesh_fit`) to degenerate `(0, 0, 0)` so
+    /// unwritten primitive slots are culled.
+    pub(super) fn emit_mesh_counts(&mut self, nv: V, np: V, guard_emit: bool) {
+        let void = self.s.t.void;
         self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+            .op(self.cur, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[nv, np]);
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
-        // Every primitive of the declared count starts culled, also those
-        // past the lanes (a count of 256 with 128 lanes): lane n culls
-        // primitives n, n + lanes, ... The host draws all it was promised,
-        // and one never written has whatever indices its memory held: long
-        // triangles over the whole target, each pixel of them shaded.
-        let passes = mesh.max_primitives.div_ceil(threads.max(1));
-        for pass in 0..passes {
-            let index = if pass == 0 {
-                flat
-            } else {
-                let past = self.s.m.i32(pass * threads);
-                self.s.m.bin(self.cur, Bin::Add, flat, past)
-            };
-            let guard = ((pass + 1) * threads > mesh.max_primitives)
-                .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
-            let at = self.begin_guarded(guard);
-            self.s.op(
-                self.cur,
-                "emitIndices",
-                Attr::NoUnwind,
-                void,
-                169,
-                &[index, z, z, z],
-            );
-            self.end_guarded(at, &[]);
-        }
-        Ok(())
+        // Every primitive of the active count starts culled so unwritten
+        // primitive slots hold zero-area `(0, 0, 0)` indices rather than
+        // uninitialized memory.
+        let guard = guard_emit.then(|| self.s.m.cmp(self.cur, pred::IULT, flat, np));
+        let at = self.begin_guarded(guard);
+        self.s.op(
+            self.cur,
+            "emitIndices",
+            Attr::NoUnwind,
+            void,
+            169,
+            &[flat, z, z, z],
+        );
+        self.end_guarded(at, &[]);
+    }
+
+    /// Decodes dynamic console `(nv, np)` from `GS_ALLOC_REQ`'s `m0`
+    /// (`nv` in bits `[9:0]`, `np` in `[22:12]` per RDNA2 ISA 12.5.1), clamps
+    /// them to the host maxima (adjusting `nv` across kept quarters when
+    /// `mesh_split > 0`), emits `setMeshOutputCounts`, and initializes
+    /// `emitIndices` up to `np`. Falls back to the static `mesh_prologue` if
+    /// `m0` has no runtime `i32` value.
+    pub(super) fn emit_dynamic_mesh_counts(&mut self, m0: Value) {
+        let Some(mesh) = self.s.mesh else {
+            return;
+        };
+        let Some(Val::I32(raw)) = self.vals.get(&m0).copied() else {
+            self.mesh_prologue(mesh);
+            return;
+        };
+        let c = self.cur;
+        let umin = |m: &mut victory_dxil::bitcode::Module, c: usize, a: V, b: V| {
+            let lt = m.cmp(c, pred::IULT, a, b);
+            m.select(c, lt, a, b)
+        };
+        let (mask_nv, sh12, mask_np) = (
+            self.s.m.i32(0x3FF),
+            self.s.m.i32(12),
+            self.s.m.i32(0x7FF),
+        );
+        let raw_nv = self.s.m.bin(c, Bin::And, raw, mask_nv);
+        let shifted = self.s.m.bin(c, Bin::LShr, raw, sh12);
+        let raw_np = self.s.m.bin(c, Bin::And, shifted, mask_np);
+        let max_console_v = self.s.m.i32(self.console_vertices());
+        let console_nv = umin(&mut self.s.m, c, raw_nv, max_console_v);
+        let host_nv = if self.mesh_split > 0 {
+            let part = self.split_part();
+            let c = self.cur;
+            let q_sz = self.s.m.i32(MESH_QUARTER);
+            let skip_lo = self.s.m.bin(c, Bin::Mul, part, q_sz);
+            let skip_hi = self.s.m.bin(c, Bin::Add, skip_lo, q_sz);
+            let before = umin(&mut self.s.m, c, console_nv, skip_lo);
+            let has_after = self.s.m.cmp(c, pred::IUGT, console_nv, skip_hi);
+            let diff = self.s.m.bin(c, Bin::Sub, console_nv, skip_hi);
+            let z = self.s.m.i32(0);
+            let after = self.s.m.select(c, has_after, diff, z);
+            let kept = self.s.m.bin(c, Bin::Add, before, after);
+            let max_host_v = self.s.m.i32(mesh.max_vertices);
+            umin(&mut self.s.m, c, kept, max_host_v)
+        } else {
+            console_nv
+        };
+        let max_p = self.s.m.i32(mesh.max_primitives);
+        let np_clamped = umin(&mut self.s.m, c, raw_np, max_p);
+        let z = self.s.m.i32(0);
+        let has_verts = self.s.m.cmp(c, pred::NE, host_nv, z);
+        let host_np = self.s.m.select(c, has_verts, np_clamped, z);
+        self.dyn_mesh_counts = Some((console_nv, host_np));
+        self.emit_mesh_counts(host_nv, host_np, true);
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -1737,30 +1831,6 @@ impl<'a> Lower<'a> {
             111,
             &[],
         )
-    }
-
-    /// `x` of lane `src` (in this lane's quad) through quad reads, whose
-    /// lane must be a constant.
-    pub(super) fn quad_pick(&mut self, x: V, src: V) -> V {
-        self.s.flags |= flags::WAVE_OPS;
-        let c = self.cur;
-        let three = self.s.m.i32(3);
-        let q = self.s.m.bin(c, Bin::And, src, three);
-        let mut r = x;
-        for n in 0..4 {
-            let kn = self.s.m.i32(n);
-            let read = self.s.op(
-                c,
-                "quadReadLaneAt.i32",
-                Attr::NoUnwind,
-                self.s.t.i32,
-                122,
-                &[x, kn],
-            );
-            let is = self.s.m.cmp(c, pred::EQ, q, kn);
-            r = self.s.m.select(c, is, read, r);
-        }
-        r
     }
 
     /// Whether a quad-local read takes its lane with the host's quad
