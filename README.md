@@ -467,6 +467,18 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
   the run started with DLSS frame generation), FSR 3.1 ↔ 4, and frame cap apply
   immediately; changing upscaler profile (`native`..`ultra-performance` or `off`) takes
   effect on the next launch.
+- **Native AA at 4K:** a scene larger than the console's own (Series X: 2560×1440)
+  needs more render-target memory than the title ships with, so two of its pools are
+  sized to the scene's pixels at start: the render-target pool, up to the 4095 MiB the
+  title's allocator can address (native 4K gets that; `VICTORY_RENDER_POOL_MB`
+  overrides), and the pages each frame's render targets share (710 → 1598 MiB).
+  Native at 4K draws 2.25× the pixels of Quality, with the GPU time and VRAM that costs:
+  **16 GB is tight.** Short runs peak at about 12.5 GB, but in a long session with ray
+  tracing and frame generation on, the render targets grow to about 6 GB and use passes
+  13 GB. Then a 16 GB card goes over its budget once other programs take their share
+  (about 17 fps instead of 25–30). Close programs that use the GPU, turn frame generation
+  off, or use Quality; with 12 GB or less, use Quality. Scenes up to native 4K are tested;
+  much larger ones (native 5K, Quality at 8K) are expected to run out of the 4095 MiB pool.
 - **Clean exit (`VICTORY_DLSS_TEARDOWN`, on by default):** before the process ends its
   other threads (Streamline's and its NGX plugins' workers are still alive then) and
   before the process's own DLLs are detached, DLSS Frame Generation is turned off, the
